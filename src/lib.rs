@@ -4,6 +4,8 @@
 //! thin wrapper around it, and so is anything else that wants to compile ZIL
 //! without shelling out.
 
+pub mod source;
+
 /// The version of the toolchain, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
