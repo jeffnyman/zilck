@@ -1,0 +1,20 @@
+[package]
+name = "zilck"
+version = "0.0.0"
+edition = "2024"
+description = "A ZIL compilation kit: compiler and assembler for Z-machine story files"
+license = "MIT OR Apache-2.0"
+authors = ["Jeff Nyman"]
+readme = "README.md"
+keywords = ["zil", "z-machine", "infocom", "compiler", "interactive-fiction"]
+categories = ["compilers", "command-line-utilities"]
+
+[lib]
+name = "zilck"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zilck"
+path = "src/main.rs"
+
+[dependencies]
