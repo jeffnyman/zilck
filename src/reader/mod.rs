@@ -492,6 +492,14 @@ mod tests {
     }
 
     #[test]
+    fn prefixes_separate_objects_without_needing_a_space() {
+        assert_eq!(round_trip("<TELL D ,PRSO,PRSI>"), "<TELL D ,PRSO ,PRSI>");
+        assert_eq!(round_trip("(A'B C;\"note\" D)"), "(A 'B C ;\"note\" D)");
+        assert_eq!(round_trip("[X%<Y>]"), "[X %<Y>]");
+        assert_eq!(round_trip("(X#FALSE ())"), "(X #FALSE ())");
+    }
+
+    #[test]
     fn a_space_between_a_prefix_and_its_object_is_allowed() {
         assert_eq!(round_trip("; \"spaced out\""), ";\"spaced out\"");
     }
@@ -515,7 +523,8 @@ mod tests {
     #[test]
     fn writing_an_atom_back_out_restores_its_escapes() {
         for text in [
-            "A\\ B", "\\,FOO", "\\1", "\\-5", "A\\<B", "A\\\\B", "\\.X", "FOO!-BAR", "A\\!\\>",
+            "A\\ B", "\\,FOO", "\\1", "\\-5", "A\\<B", "A\\\\B", "\\.X", "A\\,B", "A\\;B",
+            "FOO!-BAR", "A\\!\\>",
         ] {
             let node = read_one(text);
             assert!(matches!(node.kind, NodeKind::Atom(_)), "{text}");
