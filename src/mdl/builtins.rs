@@ -4,11 +4,9 @@
 //! written and decides for itself what to evaluate.
 
 use super::atom::known;
-use super::error::{ErrorKind, MdlError};
+use super::error::ErrorKind;
 use super::value::{Data, List, Value};
-use super::{BuiltinFn, Interp};
-
-type EvalResult = Result<Value, MdlError>;
+use super::{BuiltinFn, EvalResult, Interp, control, function};
 
 pub(super) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("+", BuiltinFn::Subr(add)),
@@ -41,6 +39,22 @@ pub(super) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("COND", BuiltinFn::Fsubr(cond)),
     ("AND", BuiltinFn::Fsubr(and)),
     ("OR", BuiltinFn::Fsubr(or)),
+    ("LIST", BuiltinFn::Subr(list)),
+    ("VECTOR", BuiltinFn::Subr(vector)),
+    ("EVAL", BuiltinFn::Subr(eval)),
+    ("APPLY", BuiltinFn::Subr(function::apply)),
+    ("FUNCTION", BuiltinFn::Fsubr(function::function)),
+    ("DEFINE", BuiltinFn::Fsubr(function::define)),
+    ("PROG", BuiltinFn::Fsubr(control::prog)),
+    ("REPEAT", BuiltinFn::Fsubr(control::repeat)),
+    ("BIND", BuiltinFn::Fsubr(control::bind)),
+    ("RETURN", BuiltinFn::Subr(control::ret)),
+    ("AGAIN", BuiltinFn::Subr(control::again)),
+    ("MAPF", BuiltinFn::Subr(control::mapf)),
+    ("MAPR", BuiltinFn::Subr(control::mapr)),
+    ("MAPRET", BuiltinFn::Subr(control::mapret)),
+    ("MAPSTOP", BuiltinFn::Subr(control::mapstop)),
+    ("MAPLEAVE", BuiltinFn::Subr(control::mapleave)),
 ];
 
 // Arithmetic. Numbers are 32 bits and wrap around on overflow.
@@ -84,7 +98,7 @@ fn divide(interp: &mut Interp, args: &[Value]) -> EvalResult {
     };
     for &divisor in divisors {
         if divisor == 0 {
-            return Err(interp.error(ErrorKind::DivisionByZero));
+            return Err(interp.error(ErrorKind::DivisionByZero).into());
         }
         result = result.wrapping_div(divisor);
     }
@@ -97,7 +111,7 @@ fn modulo(interp: &mut Interp, args: &[Value]) -> EvalResult {
     let numbers = interp.fix_args(args)?;
     let (left, right) = (numbers[0], numbers[1]);
     if right == 0 {
-        return Err(interp.error(ErrorKind::DivisionByZero));
+        return Err(interp.error(ErrorKind::DivisionByZero).into());
     }
     Ok(Value::fix(left.wrapping_rem(right)))
 }
@@ -181,6 +195,22 @@ fn type_of(interp: &mut Interp, args: &[Value]) -> EvalResult {
     Ok(Value::atom(args[0].ty()))
 }
 
+// Making structures.
+
+fn list(_interp: &mut Interp, args: &[Value]) -> EvalResult {
+    Ok(Value::list(List::from_values(args.iter().cloned())))
+}
+
+fn vector(_interp: &mut Interp, args: &[Value]) -> EvalResult {
+    Ok(Value::vector(args.to_vec()))
+}
+
+/// Evaluates its argument a second time.
+fn eval(interp: &mut Interp, args: &[Value]) -> EvalResult {
+    interp.expect_count(args, 1, "exactly 1 argument")?;
+    interp.eval_inner(&args[0])
+}
+
 // Values of atoms.
 
 fn setg(interp: &mut Interp, args: &[Value]) -> EvalResult {
@@ -204,7 +234,7 @@ fn gval(interp: &mut Interp, args: &[Value]) -> EvalResult {
         Some(value) => Ok(value),
         None => {
             let name = interp.atoms().name(atom).to_owned();
-            Err(interp.error(ErrorKind::UnassignedGlobal { name }))
+            Err(interp.error(ErrorKind::UnassignedGlobal { name }).into())
         }
     }
 }
@@ -216,7 +246,7 @@ fn lval(interp: &mut Interp, args: &[Value]) -> EvalResult {
         Some(value) => Ok(value),
         None => {
             let name = interp.atoms().name(atom).to_owned();
-            Err(interp.error(ErrorKind::UnassignedLocal { name }))
+            Err(interp.error(ErrorKind::UnassignedLocal { name }).into())
         }
     }
 }
@@ -238,11 +268,7 @@ fn is_assigned(interp: &mut Interp, args: &[Value]) -> EvalResult {
 fn quote(interp: &mut Interp, args: &List) -> EvalResult {
     match (args.first(), args.rest().is_empty()) {
         (Some(value), true) => Ok(value),
-        _ => Err(interp.error(ErrorKind::WrongArgCount {
-            builtin: "QUOTE",
-            expected: "exactly 1 argument",
-            found: args.len(),
-        })),
+        _ => Err(interp.wrong_count("exactly 1 argument", args.len()).into()),
     }
 }
 
@@ -251,22 +277,18 @@ fn quote(interp: &mut Interp, args: &List) -> EvalResult {
 /// and the last value is the result. If nothing wins, the result is false.
 fn cond(interp: &mut Interp, args: &List) -> EvalResult {
     if args.is_empty() {
-        return Err(interp.error(ErrorKind::WrongArgCount {
-            builtin: "COND",
-            expected: "at least 1 clause",
-            found: 0,
-        }));
+        return Err(interp.wrong_count("at least 1 clause", 0).into());
     }
 
     for (clause, span) in args.cells() {
         let body = match clause.data() {
             Data::List(body) if clause.ty() == known::LIST && !body.is_empty() => body.clone(),
-            _ => return Err(interp.error_at(ErrorKind::BadCondClause, span)),
+            _ => return Err(interp.error_at(ErrorKind::BadCondClause, span).into()),
         };
 
         let mut cells = body.cells();
         let Some((test, test_span)) = cells.next() else {
-            return Err(interp.error_at(ErrorKind::BadCondClause, span));
+            return Err(interp.error_at(ErrorKind::BadCondClause, span).into());
         };
         let mut result = interp.eval_at(&test, test_span)?;
         if !result.is_true() {

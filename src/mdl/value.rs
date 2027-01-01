@@ -15,6 +15,11 @@ use crate::source::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinId(pub(super) u32);
 
+/// Identifies one running `PROG`, `REPEAT`, or function call, so `RETURN`
+/// and `AGAIN` can name the one they mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameId(pub(super) u64);
+
 /// The storage shapes a value can have. Every type is built on one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prim {
@@ -25,6 +30,7 @@ pub enum Prim {
     List,
     Vector,
     Builtin,
+    Frame,
 }
 
 /// The payload of a [`Value`].
@@ -37,6 +43,7 @@ pub enum Data {
     List(List),
     Vector(MdlVector),
     Builtin(BuiltinId),
+    Frame(FrameId),
 }
 
 /// One MDL value. Cloning is cheap: structures are shared, not copied.
@@ -96,10 +103,41 @@ impl Value {
         }
     }
 
+    /// A string that shares its text with another.
+    pub(super) fn from_string(text: MdlString) -> Self {
+        Self {
+            ty: known::STRING,
+            data: Data::String(text),
+        }
+    }
+
+    /// A vector that shares its elements with another.
+    pub(super) fn from_vector(vector: MdlVector) -> Self {
+        Self {
+            ty: known::VECTOR,
+            data: Data::Vector(vector),
+        }
+    }
+
     pub(super) fn builtin(id: BuiltinId, ty: AtomId) -> Self {
         Self {
             ty,
             data: Data::Builtin(id),
+        }
+    }
+
+    /// A function: a list holding its parameter list and then its body.
+    pub(super) fn function(list: List) -> Self {
+        Self {
+            ty: known::FUNCTION,
+            data: Data::List(list),
+        }
+    }
+
+    pub(super) fn activation(frame: FrameId) -> Self {
+        Self {
+            ty: known::ACTIVATION,
+            data: Data::Frame(frame),
         }
     }
 
@@ -146,6 +184,7 @@ impl Value {
             Data::List(_) => Prim::List,
             Data::Vector(_) => Prim::Vector,
             Data::Builtin(_) => Prim::Builtin,
+            Data::Frame(_) => Prim::Frame,
         }
     }
 
@@ -158,6 +197,22 @@ impl Value {
     pub fn as_fix(&self) -> Option<i32> {
         match self.data {
             Data::Fix(value) if self.ty == known::FIX => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The string, if this is a `STRING`.
+    pub fn as_string(&self) -> Option<&MdlString> {
+        match &self.data {
+            Data::String(text) if self.ty == known::STRING => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The elements, if this is a `LIST`.
+    pub fn as_list(&self) -> Option<&List> {
+        match &self.data {
+            Data::List(list) if self.ty == known::LIST => Some(list),
             _ => None,
         }
     }
@@ -187,6 +242,7 @@ impl Value {
             (Data::List(a), Data::List(b)) => a.ptr_eq(b),
             (Data::Vector(a), Data::Vector(b)) => a.ptr_eq(b),
             (Data::Builtin(a), Data::Builtin(b)) => a == b,
+            (Data::Frame(a), Data::Frame(b)) => a == b,
             _ => false,
         }
     }
@@ -223,44 +279,95 @@ impl Value {
     }
 }
 
-/// A string value.
+/// A string value. The rest of a string shares its text with the original.
 #[derive(Debug, Clone)]
-pub struct MdlString(Rc<str>);
+pub struct MdlString {
+    whole: Rc<str>,
+    /// Where this string starts within the shared text, in bytes.
+    start: usize,
+}
 
 impl MdlString {
     pub fn new(text: &str) -> Self {
-        Self(Rc::from(text))
+        Self {
+            whole: Rc::from(text),
+            start: 0,
+        }
     }
 
     pub fn text(&self) -> &str {
-        &self.0
+        self.whole.get(self.start..).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text().is_empty()
+    }
+
+    /// The first character, if the string has one.
+    pub fn first(&self) -> Option<char> {
+        self.text().chars().next()
+    }
+
+    /// The string without its first character. The rest of an empty string
+    /// is empty.
+    pub fn rest(&self) -> MdlString {
+        let skip = self.first().map_or(0, char::len_utf8);
+        Self {
+            whole: Rc::clone(&self.whole),
+            start: self.start + skip,
+        }
     }
 }
 
-/// A vector value. Clones share the same elements.
+/// A vector value. Clones, and the rest of a vector, share the same
+/// elements.
 #[derive(Debug, Clone)]
-pub struct MdlVector(Rc<RefCell<Vec<Value>>>);
+pub struct MdlVector {
+    items: Rc<RefCell<Vec<Value>>>,
+    /// Where this vector starts within the shared elements.
+    start: usize,
+}
 
 impl MdlVector {
     pub fn new(items: Vec<Value>) -> Self {
-        Self(Rc::new(RefCell::new(items)))
+        Self {
+            items: Rc::new(RefCell::new(items)),
+            start: 0,
+        }
     }
 
     /// A copy of the elements as they are right now.
     pub fn to_vec(&self) -> Vec<Value> {
-        self.0.borrow().clone()
+        self.items
+            .borrow()
+            .get(self.start..)
+            .map_or_else(Vec::new, <[Value]>::to_vec)
     }
 
     pub fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.items.borrow().len().saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// The first element, if the vector has one.
+    pub fn first(&self) -> Option<Value> {
+        self.items.borrow().get(self.start).cloned()
+    }
+
+    /// The vector without its first element. The rest of an empty vector is
+    /// empty.
+    pub fn rest(&self) -> MdlVector {
+        Self {
+            items: Rc::clone(&self.items),
+            start: self.start + usize::from(!self.is_empty()),
+        }
+    }
+
     pub fn ptr_eq(&self, other: &MdlVector) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.items, &other.items) && self.start == other.start
     }
 }
 
@@ -436,6 +543,29 @@ mod tests {
         drop(list);
 
         assert_eq!(numbers(&tail), [2, 3]);
+    }
+
+    #[test]
+    fn the_rest_of_a_vector_shares_elements_with_it() {
+        let vector = MdlVector::new(vec![Value::fix(1), Value::fix(2)]);
+        let rest = vector.rest();
+
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest.first().and_then(|value| value.as_fix()), Some(2));
+        assert!(rest.ptr_eq(&vector.rest()));
+        assert!(!rest.ptr_eq(&vector));
+        assert!(rest.rest().is_empty());
+        assert!(rest.rest().rest().is_empty());
+    }
+
+    #[test]
+    fn the_rest_of_a_string_drops_one_character() {
+        let text = MdlString::new("\u{e9}ab");
+
+        assert_eq!(text.first(), Some('\u{e9}'));
+        assert_eq!(text.rest().text(), "ab");
+        assert_eq!(text.rest().rest().rest().text(), "");
+        assert!(text.rest().rest().rest().rest().is_empty());
     }
 
     #[test]
