@@ -83,6 +83,8 @@ pub enum TokenKind {
     BangDot,
     /// `!,`, a segment of a global value.
     BangComma,
+    /// `!'`, a segment of something quoted.
+    BangQuote,
     /// `%`, evaluate at read time.
     Percent,
     /// `%%`, evaluate at read time and throw the result away.
@@ -160,6 +162,7 @@ impl<'a> Lexer<'a> {
             Some('[') => TokenKind::UVectorOpen,
             Some('.') => TokenKind::BangDot,
             Some(',') => TokenKind::BangComma,
+            Some('\'') => TokenKind::BangQuote,
             Some('>') => TokenKind::Close(Bracket::Angle),
             Some(')') => TokenKind::Close(Bracket::Paren),
             Some(']') => TokenKind::Close(Bracket::Square),
@@ -303,13 +306,13 @@ fn ends_word(ch: char) -> bool {
         || Bracket::from_close(ch).is_some()
 }
 
-/// Whether the text of a word reads as a number: decimal like `42` or `-7`,
-/// or octal between asterisks like `*377*`.
+/// Whether the text of a word reads as a number: decimal like `42`, `-7`, or
+/// `+7`, or octal between asterisks like `*377*`.
 fn is_number(text: &str) -> bool {
     if let Some(octal) = octal_digits(text) {
         return !octal.is_empty() && octal.bytes().all(|byte| (b'0'..=b'7').contains(&byte));
     }
-    let digits = text.strip_prefix('-').unwrap_or(text);
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
@@ -464,6 +467,7 @@ mod tests {
         assert_eq!(kinds("!<"), [SegmentOpen]);
         assert_eq!(kinds("!["), [UVectorOpen]);
         assert_eq!(kinds("!.X !,Y"), [BangDot, Atom, BangComma, Atom]);
+        assert_eq!(kinds("!'Z"), [BangQuote, Atom]);
         assert_eq!(kinds("!\\A"), [Char]);
     }
 
@@ -548,11 +552,12 @@ mod tests {
 
     #[test]
     fn decimal_numbers_are_numbers() {
-        for number in ["0", "42", "-7", "65535"] {
+        for number in ["0", "42", "-7", "+7", "65535"] {
             assert_eq!(kinds(number), [Number], "{number}");
         }
         assert_eq!(decode_number("42"), Some(42));
         assert_eq!(decode_number("-7"), Some(-7));
+        assert_eq!(decode_number("+7"), Some(7));
     }
 
     #[test]
@@ -565,7 +570,7 @@ mod tests {
     #[test]
     fn things_that_only_resemble_numbers_are_atoms() {
         for atom in [
-            "*8*", "**", "*", "-", "1ST", "--5", "5-", "*12", "12*", "+5",
+            "*8*", "**", "*", "-", "+", "1ST", "--5", "+-5", "5-", "*12", "12*",
         ] {
             assert_eq!(kinds(atom), [Atom], "{atom}");
         }

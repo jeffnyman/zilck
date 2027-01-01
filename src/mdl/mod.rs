@@ -1,0 +1,1126 @@
+//! The compile-time evaluator.
+//!
+//! ZIL source is a program that runs while it's being compiled. Top-level
+//! forms are evaluated one after another in a small dialect of MDL, and the
+//! definitions a game is made of fall out of that as side effects. This
+//! module is that evaluator. It knows nothing about the Z-machine.
+//!
+//! Where MDL and ZILF disagree, this follows ZILF, since ZILF is what ZIL
+//! authors actually run today. The tests say so wherever that comes up.
+
+mod atom;
+mod builtins;
+mod error;
+mod value;
+
+use std::collections::HashMap;
+use std::fmt;
+
+pub use atom::{AtomId, AtomTable, known};
+pub use error::{ErrorKind, MdlError};
+pub use value::{BuiltinId, Data, List, MdlString, MdlVector, Prim, Value};
+
+use crate::reader::{Node, NodeKind, write_atom, write_string};
+use crate::source::Span;
+
+/// How deep evaluation can go before giving up, so runaway recursion is an
+/// error and not a crash.
+const MAX_DEPTH: usize = 400;
+
+#[derive(Clone, Copy)]
+enum BuiltinFn {
+    /// Called with its arguments already evaluated.
+    Subr(fn(&mut Interp, &[Value]) -> Result<Value, MdlError>),
+    /// Called with its arguments as written.
+    Fsubr(fn(&mut Interp, &List) -> Result<Value, MdlError>),
+}
+
+/// The evaluator and everything it knows: atoms and their values, types,
+/// and built-in subroutines.
+pub struct Interp {
+    atoms: AtomTable,
+    /// Every type, and the storage shape it's built on.
+    types: HashMap<AtomId, Prim>,
+    builtins: Vec<(&'static str, BuiltinFn)>,
+    /// Local bindings, innermost last.
+    locals: Vec<(AtomId, Value)>,
+    /// The source span of whatever is being evaluated right now.
+    span: Option<Span>,
+    /// The built-in running right now, for its error messages.
+    calling: &'static str,
+    depth: usize,
+}
+
+impl Interp {
+    pub fn new() -> Self {
+        let mut interp = Self {
+            atoms: AtomTable::new(),
+            types: HashMap::new(),
+            builtins: Vec::new(),
+            locals: Vec::new(),
+            span: None,
+            calling: "",
+            depth: 0,
+        };
+
+        for (ty, prim) in [
+            (known::FIX, Prim::Fix),
+            (known::ATOM, Prim::Atom),
+            (known::CHARACTER, Prim::Char),
+            (known::STRING, Prim::String),
+            (known::LIST, Prim::List),
+            (known::FORM, Prim::List),
+            (known::FALSE, Prim::List),
+            (known::SEGMENT, Prim::List),
+            (known::DECL, Prim::List),
+            (known::SPLICE, Prim::List),
+            (known::VECTOR, Prim::Vector),
+            (known::SUBR, Prim::Builtin),
+            (known::FSUBR, Prim::Builtin),
+        ] {
+            interp.types.insert(ty, prim);
+        }
+
+        for &(name, func) in builtins::BUILTINS {
+            let id = BuiltinId(u32::try_from(interp.builtins.len()).unwrap_or(u32::MAX));
+            let ty = match func {
+                BuiltinFn::Subr(_) => known::SUBR,
+                BuiltinFn::Fsubr(_) => known::FSUBR,
+            };
+            interp.builtins.push((name, func));
+            let atom = interp.atoms.intern(name);
+            interp.atoms.set_global(atom, Value::builtin(id, ty));
+        }
+
+        interp
+    }
+
+    pub fn atoms(&self) -> &AtomTable {
+        &self.atoms
+    }
+
+    /// Returns the atom with this name, creating it if it's new.
+    pub fn intern(&mut self, name: &str) -> AtomId {
+        self.atoms.intern(name)
+    }
+
+    /// The global value of an atom, if it has one.
+    pub fn global(&self, atom: AtomId) -> Option<Value> {
+        self.atoms.global(atom).cloned()
+    }
+
+    pub fn set_global(&mut self, atom: AtomId, value: Value) {
+        self.atoms.set_global(atom, value);
+    }
+
+    /// The local value of an atom, if it has one.
+    pub fn local(&self, atom: AtomId) -> Option<Value> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|(bound, _)| *bound == atom)
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Changes the innermost local binding of an atom, or makes one if it
+    /// has none.
+    pub fn set_local(&mut self, atom: AtomId, value: Value) {
+        match self
+            .locals
+            .iter_mut()
+            .rev()
+            .find(|(bound, _)| *bound == atom)
+        {
+            Some(binding) => binding.1 = value,
+            None => self.locals.push((atom, value)),
+        }
+    }
+
+    /// Something that prints a value the way MDL would.
+    pub fn display<'a>(&'a self, value: &'a Value) -> impl fmt::Display + 'a {
+        Printed {
+            interp: self,
+            value,
+        }
+    }
+
+    /// Converts one object of syntax to a value and evaluates it.
+    ///
+    /// Returns `None` for syntax that doesn't stand for a value: a comment,
+    /// or a `%%` form, which is evaluated and then thrown away.
+    pub fn eval_node(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
+        match self.convert(node)? {
+            Some(value) => self.eval_at(&value, Some(node.span)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Evaluates a value.
+    pub fn eval(&mut self, value: &Value) -> Result<Value, MdlError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error(ErrorKind::TooDeep));
+        }
+        self.depth += 1;
+        let result = self.eval_value(value);
+        self.depth -= 1;
+        result
+    }
+
+    /// Evaluates a value that came from a known place in the source, so any
+    /// error can point there.
+    fn eval_at(&mut self, value: &Value, span: Option<Span>) -> Result<Value, MdlError> {
+        let saved = self.span;
+        if span.is_some() {
+            self.span = span;
+        }
+        let result = self.eval(value);
+        self.span = saved;
+        result
+    }
+
+    fn eval_value(&mut self, value: &Value) -> Result<Value, MdlError> {
+        let ty = value.ty();
+        match value.data() {
+            Data::List(list) if ty == known::FORM => self.eval_form(list),
+            Data::List(list) if ty == known::LIST => {
+                let items = self.eval_items(list.cells())?;
+                Ok(Value::list(List::from_values(items)))
+            }
+            Data::List(_) if ty == known::SEGMENT => Err(self.error(ErrorKind::StraySegment)),
+            Data::Vector(vector) if ty == known::VECTOR => {
+                let cells = vector.to_vec().into_iter().map(|item| (item, None));
+                let items = self.eval_items(cells)?;
+                Ok(Value::vector(items))
+            }
+            // Everything else evaluates to itself.
+            _ => Ok(value.clone()),
+        }
+    }
+
+    /// Evaluates the elements of a structure, splicing in the results of any
+    /// segments among them.
+    fn eval_items(
+        &mut self,
+        cells: impl Iterator<Item = (Value, Option<Span>)>,
+    ) -> Result<Vec<Value>, MdlError> {
+        let mut items = Vec::new();
+
+        for (item, span) in cells {
+            let Data::List(inner) = item.data() else {
+                items.push(self.eval_at(&item, span)?);
+                continue;
+            };
+            if item.ty() != known::SEGMENT {
+                items.push(self.eval_at(&item, span)?);
+                continue;
+            }
+
+            let result = self.eval_at(&Value::form(inner.clone()), span)?;
+            match result.data() {
+                Data::List(list) => items.extend(list.iter()),
+                Data::Vector(vector) => items.extend(vector.to_vec()),
+                _ => {
+                    let ty = self.type_name(&result);
+                    return Err(self.error_at(ErrorKind::SegmentNotStructured { ty }, span));
+                }
+            }
+        }
+
+        Ok(items)
+    }
+
+    fn eval_form(&mut self, form: &List) -> Result<Value, MdlError> {
+        // An empty form is how false is written.
+        let Some(head) = form.first() else {
+            return Ok(Value::falsy());
+        };
+        let args = form.rest();
+
+        let applicable = match head.as_atom() {
+            Some(atom) => match self.global(atom).or_else(|| self.local(atom)) {
+                Some(value) => value,
+                None => {
+                    let name = self.atoms.name(atom).to_owned();
+                    return Err(self.error(ErrorKind::UnassignedCall { name }));
+                }
+            },
+            None => self.eval(&head)?,
+        };
+
+        let builtin = match applicable.data() {
+            Data::Builtin(id) => self.builtins.get(id.0 as usize).copied(),
+            _ => None,
+        };
+        let Some((name, func)) = builtin else {
+            let ty = self.type_name(&applicable);
+            return Err(self.error(ErrorKind::NotApplicable { ty }));
+        };
+
+        match func {
+            BuiltinFn::Subr(subr) => {
+                let evaluated = self.eval_items(args.cells())?;
+                self.call(name, |interp| subr(interp, &evaluated))
+            }
+            BuiltinFn::Fsubr(fsubr) => self.call(name, |interp| fsubr(interp, &args)),
+        }
+    }
+
+    /// Runs a built-in with its name on record for error messages.
+    fn call(
+        &mut self,
+        name: &'static str,
+        run: impl FnOnce(&mut Interp) -> Result<Value, MdlError>,
+    ) -> Result<Value, MdlError> {
+        let saved = std::mem::replace(&mut self.calling, name);
+        let result = run(self);
+        self.calling = saved;
+        result
+    }
+
+    /// Converts syntax to a value, without evaluating it. The exception is a
+    /// `%` form, which is evaluated on the spot and replaced by its result.
+    ///
+    /// Returns `None` for comments and `%%` forms, which leave nothing
+    /// behind.
+    pub fn convert(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
+        let span = Some(node.span);
+        let value = match &node.kind {
+            NodeKind::Atom(name) => Value::atom(self.atoms.intern(name)),
+            NodeKind::Number(number) => match i32::try_from(*number) {
+                Ok(value) => Value::fix(value),
+                Err(_) => {
+                    return Err(MdlError {
+                        kind: ErrorKind::FixOutOfRange { value: *number },
+                        span,
+                    });
+                }
+            },
+            NodeKind::String(text) => Value::string(text),
+            NodeKind::Char(ch) => Value::character(*ch),
+            NodeKind::Form(items) => Value::form(self.convert_items(items)?),
+            NodeKind::List(items) => Value::list(self.convert_items(items)?),
+            // A uniform vector is treated as an ordinary vector, as ZILF
+            // does.
+            NodeKind::Vector(items) | NodeKind::UVector(items) => {
+                Value::vector(self.convert_items(items)?.iter().collect())
+            }
+            NodeKind::Lval(inner) => return self.convert_prefixed(known::LVAL, inner, node.span),
+            NodeKind::Gval(inner) => return self.convert_prefixed(known::GVAL, inner, node.span),
+            NodeKind::Quote(inner) => return self.convert_prefixed(known::QUOTE, inner, node.span),
+            NodeKind::Segment(inner) => match self.convert(inner)? {
+                Some(form) => form.with_type(known::SEGMENT),
+                None => return Ok(None),
+            },
+            NodeKind::Typed { ty, ty_span, value } => {
+                let Some(value) = self.convert(value)? else {
+                    return Ok(None);
+                };
+                let ty = self.atoms.intern(ty);
+                let Some(&prim) = self.types.get(&ty) else {
+                    let name = self.atoms.name(ty).to_owned();
+                    return Err(MdlError {
+                        kind: ErrorKind::UnknownType { name },
+                        span: Some(*ty_span),
+                    });
+                };
+                if prim != value.prim() {
+                    let kind = ErrorKind::TypeMismatch {
+                        ty: self.atoms.name(ty).to_owned(),
+                        found: self.type_name(&value),
+                    };
+                    return Err(MdlError { kind, span });
+                }
+                value.with_type(ty)
+            }
+            NodeKind::ReadMacro { discard, form } => {
+                let Some(value) = self.convert(form)? else {
+                    return Ok(None);
+                };
+                let result = self.eval_at(&value, Some(form.span))?;
+                if *discard {
+                    return Ok(None);
+                }
+                result
+            }
+            NodeKind::Comment(_) => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    fn convert_items(&mut self, nodes: &[Node]) -> Result<List, MdlError> {
+        let mut cells = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if let Some(value) = self.convert(node)? {
+                cells.push((value, Some(node.span)));
+            }
+        }
+        Ok(List::from_cells(cells))
+    }
+
+    /// Converts `.X`, `,X`, or `'X` to the form it's shorthand for.
+    fn convert_prefixed(
+        &mut self,
+        head: AtomId,
+        inner: &Node,
+        span: Span,
+    ) -> Result<Option<Value>, MdlError> {
+        let Some(value) = self.convert(inner)? else {
+            return Ok(None);
+        };
+        Ok(Some(Value::form(List::from_cells(vec![
+            (Value::atom(head), Some(span)),
+            (value, Some(inner.span)),
+        ]))))
+    }
+
+    fn type_name(&self, value: &Value) -> String {
+        self.atoms.name(value.ty()).to_owned()
+    }
+
+    /// An error at whatever is being evaluated right now.
+    fn error(&self, kind: ErrorKind) -> MdlError {
+        MdlError {
+            kind,
+            span: self.span,
+        }
+    }
+
+    /// An error at a particular place, falling back to whatever is being
+    /// evaluated if the place isn't known.
+    fn error_at(&self, kind: ErrorKind, span: Option<Span>) -> MdlError {
+        MdlError {
+            kind,
+            span: span.or(self.span),
+        }
+    }
+
+    // Helpers for built-ins checking their arguments.
+
+    fn expect_count(
+        &self,
+        args: &[Value],
+        count: usize,
+        expected: &'static str,
+    ) -> Result<(), MdlError> {
+        if args.len() == count {
+            Ok(())
+        } else {
+            Err(self.error(ErrorKind::WrongArgCount {
+                builtin: self.calling,
+                expected,
+                found: args.len(),
+            }))
+        }
+    }
+
+    fn wrong_type(&self, args: &[Value], index: usize, expected: &'static str) -> MdlError {
+        let found = args
+            .get(index)
+            .map_or_else(|| "nothing".to_owned(), |value| self.type_name(value));
+        self.error(ErrorKind::WrongType {
+            builtin: self.calling,
+            index: index + 1,
+            expected,
+            found,
+        })
+    }
+
+    fn fix_arg(&self, args: &[Value], index: usize) -> Result<i32, MdlError> {
+        args.get(index)
+            .and_then(Value::as_fix)
+            .ok_or_else(|| self.wrong_type(args, index, "a FIX"))
+    }
+
+    fn fix_args(&self, args: &[Value]) -> Result<Vec<i32>, MdlError> {
+        (0..args.len())
+            .map(|index| self.fix_arg(args, index))
+            .collect()
+    }
+
+    fn atom_arg(&self, args: &[Value], index: usize) -> Result<AtomId, MdlError> {
+        args.get(index)
+            .and_then(Value::as_atom)
+            .ok_or_else(|| self.wrong_type(args, index, "an ATOM"))
+    }
+}
+
+impl Default for Interp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Prints a value in a form that reads back as the same value.
+struct Printed<'a> {
+    interp: &'a Interp,
+    value: &'a Value,
+}
+
+impl Printed<'_> {
+    fn write(&self, f: &mut fmt::Formatter<'_>, value: &Value) -> fmt::Result {
+        let ty = value.ty();
+        match value.data() {
+            Data::List(list) if ty == known::FORM => self.write_form(f, list),
+            Data::List(list) if ty == known::SEGMENT => {
+                f.write_str("!")?;
+                self.write_form(f, list)
+            }
+            Data::List(list) if ty == known::LIST => self.write_items(f, "(", list.iter(), ")"),
+            Data::Vector(vector) if ty == known::VECTOR => {
+                self.write_items(f, "[", vector.to_vec().into_iter(), "]")
+            }
+            Data::Fix(number) if ty == known::FIX => write!(f, "{number}"),
+            Data::Atom(atom) if ty == known::ATOM => write_atom(f, self.interp.atoms.name(*atom)),
+            Data::Char(ch) if ty == known::CHARACTER => write!(f, "!\\{ch}"),
+            Data::String(text) if ty == known::STRING => write_string(f, text.text()),
+
+            // Anything else is written as its type followed by its data.
+            data => {
+                f.write_str("#")?;
+                write_atom(f, self.interp.atoms.name(ty))?;
+                f.write_str(" ")?;
+                match data {
+                    Data::Fix(number) => write!(f, "{number}"),
+                    Data::Atom(atom) => write_atom(f, self.interp.atoms.name(*atom)),
+                    Data::Char(ch) => write!(f, "!\\{ch}"),
+                    Data::String(text) => write_string(f, text.text()),
+                    Data::List(list) => self.write_items(f, "(", list.iter(), ")"),
+                    Data::Vector(vector) => {
+                        self.write_items(f, "[", vector.to_vec().into_iter(), "]")
+                    }
+                    Data::Builtin(id) => {
+                        let name = self
+                            .interp
+                            .builtins
+                            .get(id.0 as usize)
+                            .map_or("?", |(name, _)| name);
+                        write_string(f, name)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes a form, using the `.X`, `,X`, and `'X` shorthands where they
+    /// apply.
+    fn write_form(&self, f: &mut fmt::Formatter<'_>, form: &List) -> fmt::Result {
+        let mut items = form.iter();
+        if let (Some(head), Some(operand), None) = (items.next(), items.next(), items.next()) {
+            let prefix = match head.as_atom() {
+                Some(known::LVAL) => Some("."),
+                Some(known::GVAL) => Some(","),
+                Some(known::QUOTE) => Some("'"),
+                _ => None,
+            };
+            if let Some(prefix) = prefix {
+                f.write_str(prefix)?;
+                return self.write(f, &operand);
+            }
+        }
+        self.write_items(f, "<", form.iter(), ">")
+    }
+
+    fn write_items(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        open: &str,
+        items: impl Iterator<Item = Value>,
+        close: &str,
+    ) -> fmt::Result {
+        f.write_str(open)?;
+        for (index, item) in items.enumerate() {
+            if index > 0 {
+                f.write_str(" ")?;
+            }
+            self.write(f, &item)?;
+        }
+        f.write_str(close)
+    }
+}
+
+impl fmt::Display for Printed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, self.value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::Reader;
+    use crate::source::FileId;
+
+    const FILE: FileId = FileId::new(0);
+
+    /// Evaluates every top-level object in `text`, in one interpreter, and
+    /// returns the printed form of the last value.
+    fn run(text: &str) -> Result<String, MdlError> {
+        let mut interp = Interp::new();
+        let mut last = String::new();
+        for node in Reader::new(FILE, text) {
+            let node = node.expect("expected the test source to read cleanly");
+            if let Some(value) = interp.eval_node(&node)? {
+                last = interp.display(&value).to_string();
+            }
+        }
+        Ok(last)
+    }
+
+    fn eval(text: &str) -> String {
+        match run(text) {
+            Ok(printed) => printed,
+            Err(error) => panic!("{text} failed: {error}"),
+        }
+    }
+
+    fn fail(text: &str) -> ErrorKind {
+        match run(text) {
+            Ok(printed) => panic!("{text} should have failed but gave {printed}"),
+            Err(error) => error.kind,
+        }
+    }
+
+    fn fail_span(text: &str) -> (u32, u32) {
+        let span = run(text)
+            .expect_err("expected an error")
+            .span
+            .expect("expected the error to have a span");
+        (span.start, span.end)
+    }
+
+    #[test]
+    fn simple_values_evaluate_to_themselves() {
+        assert_eq!(eval("42"), "42");
+        assert_eq!(eval("\"West of House\""), "\"West of House\"");
+        assert_eq!(eval("!\\A"), "!\\A");
+        assert_eq!(eval("LANTERN"), "LANTERN");
+    }
+
+    #[test]
+    fn an_empty_form_is_false() {
+        assert_eq!(eval("<>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn addition_and_multiplication_take_any_number_of_arguments() {
+        assert_eq!(eval("<+ 1 2>"), "3");
+        assert_eq!(eval("<+ 1 2 3 4>"), "10");
+        assert_eq!(eval("<+>"), "0");
+        assert_eq!(eval("<* 2 3 4>"), "24");
+        assert_eq!(eval("<*>"), "1");
+    }
+
+    #[test]
+    fn subtraction_and_division_work_from_the_first_argument() {
+        assert_eq!(eval("<- 10 1 2>"), "7");
+        assert_eq!(eval("</ 100 5 2>"), "10");
+    }
+
+    #[test]
+    fn with_one_argument_subtraction_negates_and_division_inverts() {
+        assert_eq!(eval("<- 5>"), "-5");
+        assert_eq!(eval("</ 5>"), "0");
+        assert_eq!(eval("</ 1>"), "1");
+        assert_eq!(eval("<->"), "0");
+        assert_eq!(eval("</>"), "1");
+    }
+
+    #[test]
+    fn division_truncates_toward_zero() {
+        assert_eq!(eval("</ 7 2>"), "3");
+        assert_eq!(eval("</ -7 2>"), "-3");
+    }
+
+    #[test]
+    fn the_remainder_takes_the_sign_of_the_number_divided() {
+        assert_eq!(eval("<MOD 7 2>"), "1");
+        assert_eq!(eval("<MOD -7 2>"), "-1");
+        assert_eq!(eval("<MOD 7 -2>"), "1");
+    }
+
+    #[test]
+    fn dividing_by_zero_is_an_error() {
+        assert_eq!(fail("</ 5 0>"), ErrorKind::DivisionByZero);
+        assert_eq!(fail("</ 0>"), ErrorKind::DivisionByZero);
+        assert_eq!(fail("<MOD 7 0>"), ErrorKind::DivisionByZero);
+    }
+
+    /// Numbers are 32 bits and wrap around, the way ZILF's do. MDL itself
+    /// ran on a 36-bit machine.
+    #[test]
+    fn arithmetic_wraps_at_32_bits() {
+        assert_eq!(eval("<+ 2147483647 1>"), "-2147483648");
+        assert_eq!(eval("<- -2147483648>"), "-2147483648");
+        assert_eq!(eval("<* 65536 65536>"), "0");
+    }
+
+    /// ZILF crashes outright on this one. Wrapping is consistent with the
+    /// rest of the arithmetic.
+    #[test]
+    fn the_one_division_that_overflows_wraps_too() {
+        assert_eq!(eval("</ -2147483648 -1>"), "-2147483648");
+        assert_eq!(eval("<MOD -2147483648 -1>"), "0");
+    }
+
+    #[test]
+    fn a_number_too_big_for_32_bits_is_an_error() {
+        assert_eq!(
+            fail("99999999999"),
+            ErrorKind::FixOutOfRange {
+                value: 99_999_999_999
+            }
+        );
+    }
+
+    #[test]
+    fn min_and_max_pick_from_their_arguments() {
+        assert_eq!(eval("<MAX 1 5 3>"), "5");
+        assert_eq!(eval("<MIN 4 2>"), "2");
+    }
+
+    #[test]
+    fn min_and_max_of_nothing_are_the_extremes() {
+        assert_eq!(eval("<MIN>"), "2147483647");
+        assert_eq!(eval("<MAX>"), "-2147483648");
+    }
+
+    /// ZILF doesn't have `ABS`. MDL does, so it's here.
+    #[test]
+    fn abs_drops_the_sign() {
+        assert_eq!(eval("<ABS -4>"), "4");
+        assert_eq!(eval("<ABS 4>"), "4");
+    }
+
+    #[test]
+    fn arithmetic_insists_on_numbers() {
+        assert_eq!(
+            fail("<+ 1 \"a\">"),
+            ErrorKind::WrongType {
+                builtin: "+",
+                index: 2,
+                expected: "a FIX",
+                found: "STRING".into()
+            }
+        );
+    }
+
+    #[test]
+    fn number_comparisons_take_exactly_two_numbers() {
+        assert_eq!(eval("<L? 1 2>"), "T");
+        assert_eq!(eval("<L? 2 2>"), "#FALSE ()");
+        assert_eq!(eval("<L=? 2 2>"), "T");
+        assert_eq!(eval("<G? 3 2>"), "T");
+        assert_eq!(eval("<G=? 2 2>"), "T");
+        assert_eq!(eval("<G=? 1 2>"), "#FALSE ()");
+        assert_eq!(
+            fail("<L? 1 2 3>"),
+            ErrorKind::WrongArgCount {
+                builtin: "L?",
+                expected: "exactly 2 arguments",
+                found: 3
+            }
+        );
+    }
+
+    #[test]
+    fn zero_and_one_have_their_own_tests() {
+        assert_eq!(eval("<0? 0>"), "T");
+        assert_eq!(eval("<0? 5>"), "#FALSE ()");
+        assert_eq!(eval("<1? 1>"), "T");
+        assert_eq!(eval("<1? 2>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn identity_is_by_value_for_simple_things() {
+        assert_eq!(eval("<==? 1 1>"), "T");
+        assert_eq!(eval("<==? FOO FOO>"), "T");
+        assert_eq!(eval("<==? FOO BAR>"), "#FALSE ()");
+        assert_eq!(eval("<==? !\\A !\\A>"), "T");
+        assert_eq!(eval("<N==? 1 2>"), "T");
+        assert_eq!(eval("<N==? 1 1>"), "#FALSE ()");
+    }
+
+    /// In MDL two separately made strings are different objects. ZILF says
+    /// they're the same if their text matches, and that's what ZIL code
+    /// written for ZILF will expect.
+    #[test]
+    fn strings_with_the_same_text_are_identical() {
+        assert_eq!(eval("<==? \"A\" \"A\">"), "T");
+        assert_eq!(eval("<==? \"A\" \"B\">"), "#FALSE ()");
+    }
+
+    #[test]
+    fn two_lists_with_the_same_contents_are_equal_but_not_identical() {
+        assert_eq!(eval("<==? '(1) '(1)>"), "#FALSE ()");
+        assert_eq!(eval("<=? '(1) '(1)>"), "T");
+        assert_eq!(eval("<=? '(1 (2 \"x\")) '(1 (2 \"x\"))>"), "T");
+        assert_eq!(eval("<N=? 1 1>"), "#FALSE ()");
+        assert_eq!(eval("<N=? '(1) '(2)>"), "T");
+    }
+
+    #[test]
+    fn values_of_different_types_are_never_equal() {
+        assert_eq!(eval("<=? 1 \"1\">"), "#FALSE ()");
+        assert_eq!(eval("<=? '(1) '<1>>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn not_turns_false_into_true_and_everything_else_into_false() {
+        assert_eq!(eval("<NOT <>>"), "T");
+        assert_eq!(eval("<NOT 5>"), "#FALSE ()");
+        assert_eq!(eval("<NOT 0>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn type_names_the_type_of_a_value() {
+        assert_eq!(eval("<TYPE 5>"), "FIX");
+        assert_eq!(eval("<TYPE \"x\">"), "STRING");
+        assert_eq!(eval("<TYPE FOO>"), "ATOM");
+        assert_eq!(eval("<TYPE !\\A>"), "CHARACTER");
+        assert_eq!(eval("<TYPE <>>"), "FALSE");
+        assert_eq!(eval("<TYPE '(1)>"), "LIST");
+        assert_eq!(eval("<TYPE '<A>>"), "FORM");
+        assert_eq!(eval("<TYPE '[1]>"), "VECTOR");
+        assert_eq!(eval("<TYPE '!<A>>"), "SEGMENT");
+        assert_eq!(eval("<TYPE ,+>"), "SUBR");
+        assert_eq!(eval("<TYPE ,COND>"), "FSUBR");
+    }
+
+    #[test]
+    fn quote_hands_back_its_argument_untouched() {
+        assert_eq!(eval("<QUOTE <+ 1 2>>"), "<+ 1 2>");
+        assert_eq!(eval("'<+ 1 2>"), "<+ 1 2>");
+        assert_eq!(eval("'FOO"), "FOO");
+        assert!(matches!(
+            fail("<QUOTE>"),
+            ErrorKind::WrongArgCount {
+                builtin: "QUOTE",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn global_values_are_set_and_read_back() {
+        assert_eq!(eval("<SETG SCORE 350>"), "350");
+        assert_eq!(eval("<SETG SCORE 350> ,SCORE"), "350");
+        assert_eq!(eval("<SETG SCORE 350> <GVAL SCORE>"), "350");
+        assert_eq!(eval("<SETG A 1> <SETG A <+ ,A 1>> ,A"), "2");
+    }
+
+    #[test]
+    fn local_values_are_set_and_read_back() {
+        assert_eq!(eval("<SET X 6>"), "6");
+        assert_eq!(eval("<SET X 6> .X"), "6");
+        assert_eq!(eval("<SET X 6> <SET X 7> <LVAL X>"), "7");
+    }
+
+    #[test]
+    fn global_and_local_values_of_one_atom_are_separate() {
+        assert_eq!(eval("<SETG X 1> <SET X 2> (,X .X)"), "(1 2)");
+    }
+
+    #[test]
+    fn reading_a_value_that_was_never_set_is_an_error() {
+        assert_eq!(
+            fail(",NOPE"),
+            ErrorKind::UnassignedGlobal {
+                name: "NOPE".into()
+            }
+        );
+        assert_eq!(
+            fail(".NOPE"),
+            ErrorKind::UnassignedLocal {
+                name: "NOPE".into()
+            }
+        );
+    }
+
+    #[test]
+    fn assigned_tests_say_whether_a_value_was_set() {
+        assert_eq!(eval("<GASSIGNED? X>"), "#FALSE ()");
+        assert_eq!(eval("<SETG X 5> <GASSIGNED? X>"), "T");
+        assert_eq!(eval("<ASSIGNED? X>"), "#FALSE ()");
+        assert_eq!(eval("<SET X 5> <ASSIGNED? X>"), "T");
+        assert_eq!(eval("<SETG X 5> <ASSIGNED? X>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn setting_something_that_is_not_an_atom_is_an_error() {
+        assert!(matches!(
+            fail("<SETG 5 5>"),
+            ErrorKind::WrongType {
+                builtin: "SETG",
+                index: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cond_runs_the_first_clause_whose_test_is_true() {
+        assert_eq!(eval("<COND (<> 1) (T 2) (T 3)>"), "2");
+        assert_eq!(eval("<COND (<L? 1 2> <+ 1 1> <+ 2 2>)>"), "4");
+    }
+
+    #[test]
+    fn a_cond_clause_with_only_a_test_gives_the_value_of_the_test() {
+        assert_eq!(eval("<COND (5)>"), "5");
+        assert_eq!(eval("<COND (<> 1) (T)>"), "T");
+    }
+
+    #[test]
+    fn a_cond_with_no_true_clause_is_false() {
+        assert_eq!(eval("<COND (<> 1)>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn cond_only_evaluates_what_it_needs() {
+        assert_eq!(eval("<COND (T 1) (<NO-SUCH-THING> 2)>"), "1");
+        assert_eq!(eval("<COND (<> <NO-SUCH-THING>) (T 2)>"), "2");
+    }
+
+    #[test]
+    fn a_malformed_cond_is_an_error() {
+        assert!(matches!(
+            fail("<COND>"),
+            ErrorKind::WrongArgCount {
+                builtin: "COND",
+                ..
+            }
+        ));
+        assert_eq!(fail("<COND ()>"), ErrorKind::BadCondClause);
+        assert_eq!(fail("<COND 5>"), ErrorKind::BadCondClause);
+    }
+
+    #[test]
+    fn and_stops_at_the_first_false() {
+        assert_eq!(eval("<AND>"), "T");
+        assert_eq!(eval("<AND 1 2>"), "2");
+        assert_eq!(eval("<AND 1 <> <NO-SUCH-THING>>"), "#FALSE ()");
+    }
+
+    #[test]
+    fn or_stops_at_the_first_true() {
+        assert_eq!(eval("<OR>"), "#FALSE ()");
+        assert_eq!(eval("<OR <> 2 <NO-SUCH-THING>>"), "2");
+        assert_eq!(eval("<OR <> #FALSE (1)>"), "#FALSE (1)");
+    }
+
+    #[test]
+    fn evaluating_a_list_or_vector_evaluates_what_is_in_it() {
+        assert_eq!(eval("(1 <+ 1 1> 3)"), "(1 2 3)");
+        assert_eq!(eval("[<+ 1 1> (<* 2 2>)]"), "[2 (4)]");
+        assert_eq!(eval("'(1 <+ 1 1> 3)"), "(1 <+ 1 1> 3)");
+    }
+
+    #[test]
+    fn segments_are_spliced_into_the_structure_around_them() {
+        assert_eq!(eval("(1 !'(2 3) 4)"), "(1 2 3 4)");
+        assert_eq!(eval("[!'(2 3) !'[4]]"), "[2 3 4]");
+        assert_eq!(eval("<SET L '(2 3)> (1 !.L)"), "(1 2 3)");
+        assert_eq!(eval("<SETG L '(2 3)> (1 !,L)"), "(1 2 3)");
+        assert_eq!(eval("(1 !'() 2)"), "(1 2)");
+    }
+
+    #[test]
+    fn segments_are_spliced_into_arguments_too() {
+        assert_eq!(eval("<+ 1 !'(2 3)>"), "6");
+    }
+
+    #[test]
+    fn a_segment_has_to_produce_a_structure() {
+        assert_eq!(
+            fail("(1 !<+ 1 1>)"),
+            ErrorKind::SegmentNotStructured { ty: "FIX".into() }
+        );
+    }
+
+    #[test]
+    fn calling_something_undefined_is_an_error() {
+        assert_eq!(
+            fail("<FROTZ 1>"),
+            ErrorKind::UnassignedCall {
+                name: "FROTZ".into()
+            }
+        );
+    }
+
+    #[test]
+    fn calling_something_that_is_not_callable_is_an_error() {
+        assert_eq!(
+            fail("<SETG FROTZ \"lamp\"> <FROTZ 1>"),
+            ErrorKind::NotApplicable {
+                ty: "STRING".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_thing_being_called_can_be_computed() {
+        assert_eq!(eval("<,+ 1 2>"), "3");
+        assert_eq!(eval("<<COND (T ,*)> 3 4>"), "12");
+    }
+
+    #[test]
+    fn a_local_value_is_called_when_there_is_no_global_one() {
+        assert_eq!(eval("<SET PLUS ,+> <PLUS 1 2>"), "3");
+    }
+
+    #[test]
+    fn a_percent_form_is_replaced_by_its_value_as_it_is_read() {
+        assert_eq!(eval("'(1 %<+ 1 1> 3)"), "(1 2 3)");
+        assert_eq!(eval("<SETG N 5> '<FOO %,N>"), "<FOO 5>");
+    }
+
+    #[test]
+    fn a_double_percent_form_is_evaluated_and_leaves_nothing_behind() {
+        assert_eq!(eval("'(1 %%<SETG SEEN T> 3)"), "(1 3)");
+        assert_eq!(eval("'(1 %%<SETG SEEN T> 3) ,SEEN"), "T");
+        assert_eq!(eval("5 %%<+ 1 1>"), "5");
+    }
+
+    #[test]
+    fn comments_leave_nothing_behind() {
+        assert_eq!(eval("(1 ;2 3)"), "(1 3)");
+        assert_eq!(eval("<+ 1 ;\"not this\" 2>"), "3");
+        assert_eq!(eval("5 ;<NO-SUCH-THING>"), "5");
+    }
+
+    #[test]
+    fn a_typed_object_takes_on_the_type_it_names() {
+        assert_eq!(eval("#FALSE (1 2)"), "#FALSE (1 2)");
+        assert_eq!(eval("<TYPE #FALSE ()>"), "FALSE");
+        assert_eq!(eval("#FIX 5"), "5");
+        assert_eq!(eval("<TYPE '#DECL ((X) FIX)>"), "DECL");
+        assert_eq!(eval("'#DECL ((X) FIX)"), "#DECL ((X) FIX)");
+    }
+
+    #[test]
+    fn a_typed_object_needs_a_real_type_and_the_right_kind_of_data() {
+        assert_eq!(
+            fail("#FROB 5"),
+            ErrorKind::UnknownType {
+                name: "FROB".into()
+            }
+        );
+        assert_eq!(
+            fail("#FALSE 5"),
+            ErrorKind::TypeMismatch {
+                ty: "FALSE".into(),
+                found: "FIX".into()
+            }
+        );
+    }
+
+    /// ZILF reads `![...]` as a plain vector, so that's what this does.
+    #[test]
+    fn a_uniform_vector_is_an_ordinary_vector() {
+        assert_eq!(eval("'![1 2]"), "[1 2]");
+        assert_eq!(eval("<TYPE '![1 2]>"), "VECTOR");
+    }
+
+    #[test]
+    fn forms_print_with_their_shorthand() {
+        assert_eq!(eval("'<GVAL X>"), ",X");
+        assert_eq!(eval("'<LVAL X>"), ".X");
+        assert_eq!(eval("'<QUOTE X>"), "'X");
+        assert_eq!(eval("''X"), "'X");
+        assert_eq!(eval("'<GVAL X Y>"), "<GVAL X Y>");
+        assert_eq!(eval("'<>"), "<>");
+        assert_eq!(eval("'<A <B> (C)>"), "<A <B> (C)>");
+    }
+
+    #[test]
+    fn segments_print_with_a_bang() {
+        assert_eq!(eval("'(1 !<A> !.B !,C)"), "(1 !<A> !.B !,C)");
+    }
+
+    #[test]
+    fn built_ins_print_as_their_type_and_name() {
+        assert_eq!(eval(",+"), "#SUBR \"+\"");
+        assert_eq!(eval(",COND"), "#FSUBR \"COND\"");
+    }
+
+    #[test]
+    fn strings_and_atoms_print_with_the_escapes_they_need() {
+        assert_eq!(eval(r#""a\"b\\c""#), r#""a\"b\\c""#);
+        assert_eq!(eval("'\\,A\\ B"), "\\,A\\ B");
+    }
+
+    /// An atom whose name looks like a number prints with a backslash, so it
+    /// reads back as an atom. That's what the MDL manual says `PRINT` does.
+    /// ZILF leaves the backslash off, which prints something that reads back
+    /// as a number.
+    #[test]
+    fn an_atom_that_looks_like_a_number_prints_with_a_backslash() {
+        assert_eq!(eval("'\\1"), "\\1");
+        assert_eq!(eval("<TYPE '\\1>"), "ATOM");
+    }
+
+    #[test]
+    fn an_error_points_at_the_innermost_thing_that_went_wrong() {
+        assert_eq!(fail_span("<+ 1 <FROTZ>>"), (5, 12));
+        assert_eq!(fail_span("  <+ 1 \"a\">"), (2, 11));
+        assert_eq!(fail_span("<COND (<> 1) 5>"), (13, 14));
+        assert_eq!(fail_span("(1 2 ,NOPE)"), (5, 10));
+    }
+
+    #[test]
+    fn an_error_in_a_percent_form_points_at_the_form() {
+        assert_eq!(fail_span("'(1 %<FROTZ>)"), (5, 12));
+    }
+
+    #[test]
+    fn an_unknown_type_points_at_the_type_name() {
+        assert_eq!(fail_span("(1 #FROB 5)"), (4, 8));
+    }
+
+    #[test]
+    fn errors_read_as_sentences() {
+        let error = run("<+ 1 \"a\">").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "+: argument 2 should be a FIX, but it's of type STRING"
+        );
+
+        let error = run("<L? 1>").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "L? takes exactly 2 arguments, but was given 1"
+        );
+    }
+
+    #[test]
+    fn an_error_does_not_disturb_what_came_before() {
+        let mut interp = Interp::new();
+        let nodes: Vec<_> = Reader::new(FILE, "<SETG X 1> <SETG X <FROTZ>> ,X")
+            .map(Result::unwrap)
+            .collect();
+
+        assert!(interp.eval_node(&nodes[0]).is_ok());
+        assert!(interp.eval_node(&nodes[1]).is_err());
+        let value = interp.eval_node(&nodes[2]).unwrap().unwrap();
+        assert_eq!(interp.display(&value).to_string(), "1");
+    }
+
+    #[test]
+    fn deeply_nested_source_still_evaluates() {
+        let depth = 200;
+        let text = format!("{}1{}", "<+ 1 ".repeat(depth), ">".repeat(depth));
+
+        assert_eq!(eval(&text), (depth + 1).to_string());
+    }
+
+    #[test]
+    fn evaluation_that_goes_too_deep_is_an_error_and_not_a_crash() {
+        let mut interp = Interp::new();
+        let plus = interp.intern("+");
+        let mut value = Value::fix(1);
+        for _ in 0..2000 {
+            value = Value::form(List::from_values([Value::atom(plus), value]));
+        }
+
+        assert_eq!(interp.eval(&value).unwrap_err().kind, ErrorKind::TooDeep);
+    }
+}

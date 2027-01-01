@@ -1,0 +1,58 @@
+//! Tests that run against source kept outside the repository.
+//!
+//! The corpus lives in a resources directory next to the repository, or
+//! wherever `ZILCK_RESOURCES` points. When it isn't there, these tests pass
+//! without doing anything.
+
+use std::path::PathBuf;
+
+use zilck::reader::Reader;
+use zilck::source::SourceMap;
+
+fn resources() -> Option<PathBuf> {
+    let dir = std::env::var_os("ZILCK_RESOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zilck-resources"));
+    dir.is_dir().then_some(dir)
+}
+
+#[test]
+fn zork1_source_reads_without_errors() {
+    let Some(dir) = resources().map(|dir| dir.join("corpus/zork1-zil")) else {
+        eprintln!("skipped: no resources directory");
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        eprintln!("skipped: no Zork I source in the resources directory");
+        return;
+    };
+
+    let mut map = SourceMap::new();
+    let mut problems = Vec::new();
+    let mut forms = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "zil") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("the file should be readable");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let file = map.add(name.clone(), text).expect("the file should fit");
+        let source = map.get(file).unwrap();
+
+        for result in Reader::new(file, source.text()) {
+            match result {
+                Ok(_) => forms += 1,
+                Err(error) => {
+                    let at = source.line_col(error.span().start);
+                    problems.push(format!("{name}:{}:{}: {error}", at.line, at.column));
+                }
+            }
+        }
+    }
+
+    assert!(problems.is_empty(), "read errors:\n{}", problems.join("\n"));
+    assert!(forms > 0, "expected to find some source to read");
+}

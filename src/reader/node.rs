@@ -51,8 +51,9 @@ pub enum NodeKind {
     Gval(Box<Node>),
     /// `'X`, something quoted.
     Quote(Box<Node>),
-    /// `!<...>`, `!.X`, or `!,X`: a form, local value, or global value whose
-    /// result is spliced into the structure around it.
+    /// `!<...>`, `!.X`, `!,X`, or `!'X`: a form, local value, global value,
+    /// or quoted object whose result is spliced into the structure around
+    /// it.
     Segment(Box<Node>),
     /// `#TYPE value`
     Typed {
@@ -115,7 +116,8 @@ fn write_sequence(
     f.write_str(close)
 }
 
-fn write_string(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+/// Writes a string the way it would be typed: quoted, with escapes.
+pub(crate) fn write_string(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
     f.write_str("\"")?;
     for ch in text.chars() {
         if ch == '"' || ch == '\\' {
@@ -126,7 +128,9 @@ fn write_string(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
     f.write_str("\"")
 }
 
-fn write_atom(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
+/// Writes an atom's name with whatever backslashes it needs to read back as
+/// the same atom.
+pub(crate) fn write_atom(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
     let number_like = looks_like_number(name);
     let mut chars = name.chars().peekable();
     let mut is_first = true;
