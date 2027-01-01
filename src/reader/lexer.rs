@@ -290,9 +290,15 @@ fn is_separator(ch: char) -> bool {
     ch.is_whitespace() || ch.is_control()
 }
 
+/// Whether a character ends the atom or number before it.
+///
+/// Besides whitespace and brackets, that's the prefix characters `,` `#` `'`
+/// `;` and `%`, which start a new object wherever they turn up. A `.` is the
+/// odd one out: it only counts as a prefix at the start of an object, so
+/// `A.B` is a single atom.
 fn ends_word(ch: char) -> bool {
     is_separator(ch)
-        || ch == '"'
+        || ",#';%\"".contains(ch)
         || Bracket::from_open(ch).is_some()
         || Bracket::from_close(ch).is_some()
 }
@@ -357,7 +363,7 @@ fn unescape(text: &str) -> String {
 pub(super) fn needs_escape(ch: char, is_first: bool, next: Option<char>) -> bool {
     ch == '\\'
         || ends_word(ch)
-        || (is_first && ".,';%#!".contains(ch))
+        || (is_first && ".!".contains(ch))
         || (ch == '!' && next.is_some_and(|next| ")>]".contains(next)))
 }
 
@@ -509,15 +515,35 @@ mod tests {
         }
     }
 
-    /// Prefix characters only mean something at the start of an object. In
-    /// the middle of an atom they're ordinary characters, which is how MDL
-    /// reads them.
+    /// A `.` is only a prefix at the start of an object. Anywhere else in an
+    /// atom it's an ordinary character.
     #[test]
-    fn prefix_characters_inside_an_atom_are_ordinary() {
-        for atom in ["A.B", "A,B", "A'B", "A;B", "A%B", "A#B"] {
+    fn a_dot_inside_an_atom_is_ordinary() {
+        for atom in ["A.B", "A.or.B", "1.2.345", "P-IT.OBJECT"] {
             assert_eq!(texts(atom), [atom]);
             assert_eq!(kinds(atom), [Atom], "{atom}");
         }
+    }
+
+    /// The other prefix characters are separators: they end an atom and start
+    /// a new object, with or without a space in between.
+    #[test]
+    fn other_prefix_characters_end_an_atom() {
+        assert_eq!(texts("A,B"), ["A", ",", "B"]);
+        assert_eq!(kinds("A,B"), [Atom, Comma, Atom]);
+        assert_eq!(kinds("A'B"), [Atom, Quote, Atom]);
+        assert_eq!(kinds("A;B"), [Atom, Semicolon, Atom]);
+        assert_eq!(kinds("A%B"), [Atom, Percent, Atom]);
+        assert_eq!(kinds("A%%B"), [Atom, PercentPercent, Atom]);
+        assert_eq!(kinds("A#B"), [Atom, Hash, Atom]);
+        assert_eq!(kinds("12,B"), [Number, Comma, Atom]);
+    }
+
+    #[test]
+    fn a_backslash_keeps_a_separator_inside_an_atom() {
+        assert_eq!(texts("A\\,B"), ["A\\,B"]);
+        assert_eq!(kinds("A\\;B"), [Atom]);
+        assert_eq!(decode_atom("A\\,B"), "A,B");
     }
 
     #[test]
