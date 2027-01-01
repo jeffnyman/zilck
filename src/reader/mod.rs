@@ -22,6 +22,7 @@ pub use lexer::{
     Bracket, Lexer, Token, TokenKind, decode_atom, decode_char, decode_number, decode_string,
 };
 pub use node::{Node, NodeKind};
+pub(crate) use node::{write_atom, write_string};
 
 use crate::source::{FileId, Span};
 
