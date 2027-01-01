@@ -48,6 +48,8 @@ known_atoms! {
     LVAL = "LVAL",
     GVAL = "GVAL",
     QUOTE = "QUOTE",
+    FUNCTION = "FUNCTION",
+    ACTIVATION = "ACTIVATION",
 }
 
 #[derive(Debug)]

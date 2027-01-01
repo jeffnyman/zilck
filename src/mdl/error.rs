@@ -2,6 +2,7 @@
 
 use thiserror::Error;
 
+use super::value::{FrameId, Value};
 use crate::source::Span;
 
 /// An evaluation error and, when it's known, where in the source it
@@ -67,4 +68,103 @@ pub enum ErrorKind {
 
     #[error("this is nested too deeply to evaluate")]
     TooDeep,
+
+    #[error("bad parameter list: {reason}")]
+    BadParameters { reason: &'static str },
+
+    #[error("a function needs a parameter list and at least one expression after it")]
+    BadFunction,
+
+    #[error("too few arguments in a call to {function}")]
+    TooFewArguments { function: String },
+
+    #[error("too many arguments in a call to {function}")]
+    TooManyArguments { function: String },
+
+    #[error("`{name}` already has a global value, so it can't be defined again")]
+    AlreadyDefined { name: String },
+
+    #[error("{builtin} only works inside a PROG or a REPEAT")]
+    NoEnclosingProg { builtin: &'static str },
+
+    #[error("{builtin} was given an activation that isn't running anymore")]
+    StaleActivation { builtin: &'static str },
+
+    #[error("{builtin} only works inside a MAPF or a MAPR")]
+    NoEnclosingMap { builtin: &'static str },
+}
+
+/// Why evaluation stopped early. Besides a real error, that can be `RETURN`,
+/// `AGAIN`, or one of the `MAPF` escapes on its way out to whatever is going
+/// to catch it.
+///
+/// This is boxed to keep it small. It's the error half of the result of
+/// every evaluation, and evaluation nests deeply.
+#[derive(Debug)]
+pub(super) struct Unwind(Box<Cause>);
+
+#[derive(Debug)]
+pub(super) enum Cause {
+    Error(MdlError),
+    Control {
+        kind: Control,
+        /// Where it was raised, in case nothing catches it.
+        span: Option<Span>,
+    },
+}
+
+#[derive(Debug)]
+pub(super) enum Control {
+    /// Leave a `PROG`, `REPEAT`, or function with this value. With no
+    /// target, that's the nearest `PROG` or `REPEAT`.
+    Return {
+        value: Value,
+        target: Option<FrameId>,
+    },
+    /// Start a `PROG`, `REPEAT`, or function body over.
+    Again { target: Option<FrameId> },
+    /// Hand these values to the `MAPF` or `MAPR` in progress and carry on.
+    MapRet(Vec<Value>),
+    /// Hand these values over and stop mapping.
+    MapStop(Vec<Value>),
+    /// Stop mapping at once and make this the result.
+    MapLeave(Value),
+}
+
+impl From<MdlError> for Unwind {
+    fn from(error: MdlError) -> Self {
+        Unwind(Box::new(Cause::Error(error)))
+    }
+}
+
+impl Unwind {
+    pub(super) fn control(kind: Control, span: Option<Span>) -> Self {
+        Unwind(Box::new(Cause::Control { kind, span }))
+    }
+
+    pub(super) fn into_cause(self) -> Cause {
+        *self.0
+    }
+
+    /// The error this amounts to when nothing caught it.
+    pub(super) fn into_error(self) -> MdlError {
+        let (kind, span) = match self.into_cause() {
+            Cause::Error(error) => return error,
+            Cause::Control { kind, span } => (kind, span),
+        };
+        let kind = match kind {
+            Control::Return { target: None, .. } => {
+                ErrorKind::NoEnclosingProg { builtin: "RETURN" }
+            }
+            Control::Return { .. } => ErrorKind::StaleActivation { builtin: "RETURN" },
+            Control::Again { target: None } => ErrorKind::NoEnclosingProg { builtin: "AGAIN" },
+            Control::Again { .. } => ErrorKind::StaleActivation { builtin: "AGAIN" },
+            Control::MapRet(_) => ErrorKind::NoEnclosingMap { builtin: "MAPRET" },
+            Control::MapStop(_) => ErrorKind::NoEnclosingMap { builtin: "MAPSTOP" },
+            Control::MapLeave(_) => ErrorKind::NoEnclosingMap {
+                builtin: "MAPLEAVE",
+            },
+        };
+        MdlError { kind, span }
+    }
 }

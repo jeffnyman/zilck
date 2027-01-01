@@ -10,7 +10,9 @@
 
 mod atom;
 mod builtins;
+mod control;
 mod error;
+mod function;
 mod value;
 
 use std::collections::HashMap;
@@ -18,21 +20,38 @@ use std::fmt;
 
 pub use atom::{AtomId, AtomTable, known};
 pub use error::{ErrorKind, MdlError};
-pub use value::{BuiltinId, Data, List, MdlString, MdlVector, Prim, Value};
+pub use value::{BuiltinId, Data, FrameId, List, MdlString, MdlVector, Prim, Value};
+
+use error::Unwind;
+use function::Args;
 
 use crate::reader::{Node, NodeKind, write_atom, write_string};
 use crate::source::Span;
 
-/// How deep evaluation can go before giving up, so runaway recursion is an
-/// error and not a crash.
-const MAX_DEPTH: usize = 400;
+/// How much stack evaluation can use before giving up, unless told
+/// otherwise. See [`Interp::set_stack_budget`].
+const DEFAULT_STACK_BUDGET: usize = 1024 * 1024;
+
+/// Roughly where the stack is right now, as an address.
+#[inline(never)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::ptr::from_ref(&marker).addr()
+}
+
+/// What evaluation gives back inside the evaluator, where a `RETURN` on its
+/// way out travels the same road as an error.
+type EvalResult = Result<Value, Unwind>;
+
+/// A local binding: an atom and its value, if it has one yet.
+type Binding = (AtomId, Option<Value>);
 
 #[derive(Clone, Copy)]
 enum BuiltinFn {
     /// Called with its arguments already evaluated.
-    Subr(fn(&mut Interp, &[Value]) -> Result<Value, MdlError>),
+    Subr(fn(&mut Interp, &[Value]) -> EvalResult),
     /// Called with its arguments as written.
-    Fsubr(fn(&mut Interp, &List) -> Result<Value, MdlError>),
+    Fsubr(fn(&mut Interp, &List) -> EvalResult),
 }
 
 /// The evaluator and everything it knows: atoms and their values, types,
@@ -42,13 +61,19 @@ pub struct Interp {
     /// Every type, and the storage shape it's built on.
     types: HashMap<AtomId, Prim>,
     builtins: Vec<(&'static str, BuiltinFn)>,
-    /// Local bindings, innermost last.
-    locals: Vec<(AtomId, Value)>,
+    /// Local bindings, innermost last. A binding can exist without having
+    /// a value yet.
+    locals: Vec<Binding>,
+    /// How many activations have been handed out.
+    frames: u64,
     /// The source span of whatever is being evaluated right now.
     span: Option<Span>,
     /// The built-in running right now, for its error messages.
     calling: &'static str,
-    depth: usize,
+    /// How many bytes of stack evaluation is allowed to use.
+    stack_budget: usize,
+    /// Where the stack was when the outermost evaluation started.
+    stack_base: Option<usize>,
 }
 
 impl Interp {
@@ -58,9 +83,11 @@ impl Interp {
             types: HashMap::new(),
             builtins: Vec::new(),
             locals: Vec::new(),
+            frames: 0,
             span: None,
             calling: "",
-            depth: 0,
+            stack_budget: DEFAULT_STACK_BUDGET,
+            stack_base: None,
         };
 
         for (ty, prim) in [
@@ -74,6 +101,8 @@ impl Interp {
             (known::SEGMENT, Prim::List),
             (known::DECL, Prim::List),
             (known::SPLICE, Prim::List),
+            (known::FUNCTION, Prim::List),
+            (known::ACTIVATION, Prim::Frame),
             (known::VECTOR, Prim::Vector),
             (known::SUBR, Prim::Builtin),
             (known::FSUBR, Prim::Builtin),
@@ -119,7 +148,7 @@ impl Interp {
             .iter()
             .rev()
             .find(|(bound, _)| *bound == atom)
-            .map(|(_, value)| value.clone())
+            .and_then(|(_, value)| value.clone())
     }
 
     /// Changes the innermost local binding of an atom, or makes one if it
@@ -131,9 +160,33 @@ impl Interp {
             .rev()
             .find(|(bound, _)| *bound == atom)
         {
-            Some(binding) => binding.1 = value,
-            None => self.locals.push((atom, value)),
+            Some(binding) => binding.1 = Some(value),
+            None => self.locals.push((atom, Some(value))),
         }
+    }
+
+    /// Adds a new local binding that hides any other for the same atom. The
+    /// caller is responsible for taking it off again.
+    fn bind(&mut self, atom: AtomId, value: Option<Value>) {
+        self.locals.push((atom, value));
+    }
+
+    /// A fresh activation, unlike any handed out before.
+    fn new_frame(&mut self) -> FrameId {
+        self.frames += 1;
+        FrameId(self.frames)
+    }
+
+    /// Sets how many bytes of stack evaluation may use before it gives up
+    /// with an error. That limit is what turns runaway recursion in MDL
+    /// code into an error message and not a crash.
+    ///
+    /// The default is 1 MiB, which suits a thread with the usual 2 MiB
+    /// stack. MDL code that recurses deeply needs more than that: run the
+    /// evaluator on a thread with a big stack and raise the budget to match,
+    /// leaving some room to spare.
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
     }
 
     /// Something that prints a value the way MDL would.
@@ -150,35 +203,47 @@ impl Interp {
     /// or a `%%` form, which is evaluated and then thrown away.
     pub fn eval_node(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
         match self.convert(node)? {
-            Some(value) => self.eval_at(&value, Some(node.span)).map(Some),
+            Some(value) => self
+                .eval_at(&value, Some(node.span))
+                .map(Some)
+                .map_err(Unwind::into_error),
             None => Ok(None),
         }
     }
 
     /// Evaluates a value.
     pub fn eval(&mut self, value: &Value) -> Result<Value, MdlError> {
-        if self.depth >= MAX_DEPTH {
-            return Err(self.error(ErrorKind::TooDeep));
+        self.eval_inner(value).map_err(Unwind::into_error)
+    }
+
+    fn eval_inner(&mut self, value: &Value) -> EvalResult {
+        let here = stack_position();
+        let Some(base) = self.stack_base else {
+            // This is the outermost evaluation, so measure from here.
+            self.stack_base = Some(here);
+            let result = self.eval_value(value);
+            self.stack_base = None;
+            return result;
+        };
+        if base.abs_diff(here) > self.stack_budget {
+            return Err(self.error(ErrorKind::TooDeep).into());
         }
-        self.depth += 1;
-        let result = self.eval_value(value);
-        self.depth -= 1;
-        result
+        self.eval_value(value)
     }
 
     /// Evaluates a value that came from a known place in the source, so any
     /// error can point there.
-    fn eval_at(&mut self, value: &Value, span: Option<Span>) -> Result<Value, MdlError> {
+    fn eval_at(&mut self, value: &Value, span: Option<Span>) -> EvalResult {
         let saved = self.span;
         if span.is_some() {
             self.span = span;
         }
-        let result = self.eval(value);
+        let result = self.eval_inner(value);
         self.span = saved;
         result
     }
 
-    fn eval_value(&mut self, value: &Value) -> Result<Value, MdlError> {
+    fn eval_value(&mut self, value: &Value) -> EvalResult {
         let ty = value.ty();
         match value.data() {
             Data::List(list) if ty == known::FORM => self.eval_form(list),
@@ -186,7 +251,9 @@ impl Interp {
                 let items = self.eval_items(list.cells())?;
                 Ok(Value::list(List::from_values(items)))
             }
-            Data::List(_) if ty == known::SEGMENT => Err(self.error(ErrorKind::StraySegment)),
+            Data::List(_) if ty == known::SEGMENT => {
+                Err(self.error(ErrorKind::StraySegment).into())
+            }
             Data::Vector(vector) if ty == known::VECTOR => {
                 let cells = vector.to_vec().into_iter().map(|item| (item, None));
                 let items = self.eval_items(cells)?;
@@ -202,75 +269,98 @@ impl Interp {
     fn eval_items(
         &mut self,
         cells: impl Iterator<Item = (Value, Option<Span>)>,
-    ) -> Result<Vec<Value>, MdlError> {
+    ) -> Result<Vec<Value>, Unwind> {
         let mut items = Vec::new();
-
         for (item, span) in cells {
-            let Data::List(inner) = item.data() else {
-                items.push(self.eval_at(&item, span)?);
-                continue;
-            };
-            if item.ty() != known::SEGMENT {
-                items.push(self.eval_at(&item, span)?);
-                continue;
-            }
-
-            let result = self.eval_at(&Value::form(inner.clone()), span)?;
-            match result.data() {
-                Data::List(list) => items.extend(list.iter()),
-                Data::Vector(vector) => items.extend(vector.to_vec()),
-                _ => {
-                    let ty = self.type_name(&result);
-                    return Err(self.error_at(ErrorKind::SegmentNotStructured { ty }, span));
-                }
+            match self.eval_segment(&item, span)? {
+                Some(spliced) => items.extend(spliced),
+                None => items.push(self.eval_at(&item, span)?),
             }
         }
-
         Ok(items)
     }
 
-    fn eval_form(&mut self, form: &List) -> Result<Value, MdlError> {
+    /// If this is a segment, evaluates it and returns the elements it
+    /// stands for.
+    fn eval_segment(
+        &mut self,
+        item: &Value,
+        span: Option<Span>,
+    ) -> Result<Option<Vec<Value>>, Unwind> {
+        let Data::List(inner) = item.data() else {
+            return Ok(None);
+        };
+        if item.ty() != known::SEGMENT {
+            return Ok(None);
+        }
+
+        let result = self.eval_at(&Value::form(inner.clone()), span)?;
+        match result.data() {
+            Data::List(list) => Ok(Some(list.iter().collect())),
+            Data::Vector(vector) => Ok(Some(vector.to_vec())),
+            _ => {
+                let ty = self.type_name(&result);
+                Err(self
+                    .error_at(ErrorKind::SegmentNotStructured { ty }, span)
+                    .into())
+            }
+        }
+    }
+
+    fn eval_form(&mut self, form: &List) -> EvalResult {
         // An empty form is how false is written.
         let Some(head) = form.first() else {
             return Ok(Value::falsy());
         };
-        let args = form.rest();
 
-        let applicable = match head.as_atom() {
+        let name = head.as_atom();
+        let applicable = match name {
             Some(atom) => match self.global(atom).or_else(|| self.local(atom)) {
                 Some(value) => value,
                 None => {
                     let name = self.atoms.name(atom).to_owned();
-                    return Err(self.error(ErrorKind::UnassignedCall { name }));
+                    return Err(self.error(ErrorKind::UnassignedCall { name }).into());
                 }
             },
-            None => self.eval(&head)?,
+            None => self.eval_inner(&head)?,
         };
 
-        let builtin = match applicable.data() {
-            Data::Builtin(id) => self.builtins.get(id.0 as usize).copied(),
-            _ => None,
-        };
-        let Some((name, func)) = builtin else {
-            let ty = self.type_name(&applicable);
-            return Err(self.error(ErrorKind::NotApplicable { ty }));
-        };
+        self.apply(&applicable, Args::unevaluated(form.rest()), name)
+    }
 
-        match func {
-            BuiltinFn::Subr(subr) => {
-                let evaluated = self.eval_items(args.cells())?;
-                self.call(name, |interp| subr(interp, &evaluated))
+    /// Applies something to arguments. `name` is the atom it was called
+    /// through, if there was one, for error messages.
+    fn apply(&mut self, applicable: &Value, args: Args, name: Option<AtomId>) -> EvalResult {
+        match applicable.data() {
+            Data::Builtin(id) => match self.builtins.get(id.0 as usize).copied() {
+                Some((name, BuiltinFn::Subr(subr))) => {
+                    let evaluated = args.into_values(self)?;
+                    self.call(name, |interp| subr(interp, &evaluated))
+                }
+                Some((name, BuiltinFn::Fsubr(fsubr))) => {
+                    let written = args.into_written();
+                    self.call(name, |interp| fsubr(interp, &written))
+                }
+                None => Err(self.not_applicable(applicable)),
+            },
+            Data::List(function) if applicable.ty() == known::FUNCTION => {
+                self.apply_function(function, args, name)
             }
-            BuiltinFn::Fsubr(fsubr) => self.call(name, |interp| fsubr(interp, &args)),
+            _ => Err(self.not_applicable(applicable)),
         }
+    }
+
+    fn not_applicable(&self, value: &Value) -> Unwind {
+        let ty = self.type_name(value);
+        self.error(ErrorKind::NotApplicable { ty }).into()
     }
 
     /// Runs a built-in with its name on record for error messages.
     fn call(
         &mut self,
         name: &'static str,
-        run: impl FnOnce(&mut Interp) -> Result<Value, MdlError>,
-    ) -> Result<Value, MdlError> {
+        run: impl FnOnce(&mut Interp) -> EvalResult,
+    ) -> EvalResult {
         let saved = std::mem::replace(&mut self.calling, name);
         let result = run(self);
         self.calling = saved;
@@ -336,7 +426,9 @@ impl Interp {
                 let Some(value) = self.convert(form)? else {
                     return Ok(None);
                 };
-                let result = self.eval_at(&value, Some(form.span))?;
+                let result = self
+                    .eval_at(&value, Some(form.span))
+                    .map_err(Unwind::into_error)?;
                 if *discard {
                     return Ok(None);
                 }
@@ -437,6 +529,15 @@ impl Interp {
             .collect()
     }
 
+    /// An error for a built-in given the wrong number of arguments.
+    fn wrong_count(&self, expected: &'static str, found: usize) -> MdlError {
+        self.error(ErrorKind::WrongArgCount {
+            builtin: self.calling,
+            expected,
+            found,
+        })
+    }
+
     fn atom_arg(&self, args: &[Value], index: usize) -> Result<AtomId, MdlError> {
         args.get(index)
             .and_then(Value::as_atom)
@@ -488,6 +589,7 @@ impl Printed<'_> {
                     Data::Vector(vector) => {
                         self.write_items(f, "[", vector.to_vec().into_iter(), "]")
                     }
+                    Data::Frame(frame) => write!(f, "{}", frame.0),
                     Data::Builtin(id) => {
                         let name = self
                             .interp
@@ -544,17 +646,18 @@ impl fmt::Display for Printed<'_> {
     }
 }
 
+/// Helpers shared by the evaluator's tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod testing {
+    use super::{ErrorKind, Interp, MdlError};
     use crate::reader::Reader;
     use crate::source::FileId;
 
-    const FILE: FileId = FileId::new(0);
+    pub(super) const FILE: FileId = FileId::new(0);
 
     /// Evaluates every top-level object in `text`, in one interpreter, and
     /// returns the printed form of the last value.
-    fn run(text: &str) -> Result<String, MdlError> {
+    pub(super) fn run(text: &str) -> Result<String, MdlError> {
         let mut interp = Interp::new();
         let mut last = String::new();
         for node in Reader::new(FILE, text) {
@@ -566,27 +669,34 @@ mod tests {
         Ok(last)
     }
 
-    fn eval(text: &str) -> String {
+    pub(super) fn eval(text: &str) -> String {
         match run(text) {
             Ok(printed) => printed,
             Err(error) => panic!("{text} failed: {error}"),
         }
     }
 
-    fn fail(text: &str) -> ErrorKind {
+    pub(super) fn fail(text: &str) -> ErrorKind {
         match run(text) {
             Ok(printed) => panic!("{text} should have failed but gave {printed}"),
             Err(error) => error.kind,
         }
     }
 
-    fn fail_span(text: &str) -> (u32, u32) {
+    pub(super) fn fail_span(text: &str) -> (u32, u32) {
         let span = run(text)
             .expect_err("expected an error")
             .span
             .expect("expected the error to have a span");
         (span.start, span.end)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{FILE, eval, fail, fail_span, run};
+    use super::*;
+    use crate::reader::Reader;
 
     #[test]
     fn simple_values_evaluate_to_themselves() {
@@ -1105,6 +1215,30 @@ mod tests {
     }
 
     #[test]
+    fn runaway_recursion_is_an_error_and_not_a_crash() {
+        assert_eq!(
+            fail("<DEFINE FOREVER (N) <+ 1 <FOREVER .N>>> <FOREVER 1>"),
+            ErrorKind::TooDeep
+        );
+    }
+
+    #[test]
+    fn evaluation_works_again_after_going_too_deep() {
+        let mut interp = Interp::new();
+        let nodes: Vec<_> = Reader::new(FILE, "<DEFINE F () <F>> <F> <+ 1 2>")
+            .map(Result::unwrap)
+            .collect();
+
+        assert!(interp.eval_node(&nodes[0]).is_ok());
+        assert_eq!(
+            interp.eval_node(&nodes[1]).unwrap_err().kind,
+            ErrorKind::TooDeep
+        );
+        let value = interp.eval_node(&nodes[2]).unwrap().unwrap();
+        assert_eq!(interp.display(&value).to_string(), "3");
+    }
+
+    #[test]
     fn deeply_nested_source_still_evaluates() {
         let depth = 200;
         let text = format!("{}1{}", "<+ 1 ".repeat(depth), ">".repeat(depth));
@@ -1115,6 +1249,7 @@ mod tests {
     #[test]
     fn evaluation_that_goes_too_deep_is_an_error_and_not_a_crash() {
         let mut interp = Interp::new();
+        interp.set_stack_budget(64 * 1024);
         let plus = interp.intern("+");
         let mut value = Value::fix(1);
         for _ in 0..2000 {
