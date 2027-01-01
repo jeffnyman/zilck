@@ -135,6 +135,7 @@ impl<'a> Reader<'a> {
             }),
             TokenKind::BangDot => self.segment_of(span, "!.", NodeKind::Lval),
             TokenKind::BangComma => self.segment_of(span, "!,", NodeKind::Gval),
+            TokenKind::BangQuote => self.segment_of(span, "!'", NodeKind::Quote),
 
             TokenKind::Hash => self.typed(span),
         }
@@ -207,7 +208,8 @@ impl<'a> Reader<'a> {
         Ok(Node::new(wrap(Box::new(inner)), whole))
     }
 
-    /// Reads `!.X` or `!,X`: a segment wrapping a local or global value.
+    /// Reads `!.X`, `!,X`, or `!'X`: a segment wrapping a local value, a
+    /// global value, or something quoted.
     fn segment_of(
         &mut self,
         span: Span,
@@ -429,6 +431,12 @@ mod tests {
             panic!("expected a segment");
         };
         assert!(matches!(inner.kind, NodeKind::Gval(_)));
+
+        let NodeKind::Segment(inner) = read_one("!'(A B)").kind else {
+            panic!("expected a segment");
+        };
+        assert!(matches!(inner.kind, NodeKind::Quote(_)));
+        assert_eq!(round_trip("(1 !'(A B) 2)"), "(1 !'(A B) 2)");
     }
 
     #[test]

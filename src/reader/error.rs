@@ -19,7 +19,7 @@ pub enum ReadError {
     #[error("a backslash needs a character after it")]
     DanglingEscape { span: Span },
 
-    #[error("`!` has to be followed by `<`, `[`, `.`, `,`, `\\`, or a closing bracket")]
+    #[error("`!` has to be followed by `<`, `[`, `.`, `,`, `'`, `\\`, or a closing bracket")]
     UnexpectedBang { span: Span },
 
     #[error("this number is too large to read")]

@@ -83,6 +83,8 @@ pub enum TokenKind {
     BangDot,
     /// `!,`, a segment of a global value.
     BangComma,
+    /// `!'`, a segment of something quoted.
+    BangQuote,
     /// `%`, evaluate at read time.
     Percent,
     /// `%%`, evaluate at read time and throw the result away.
@@ -160,6 +162,7 @@ impl<'a> Lexer<'a> {
             Some('[') => TokenKind::UVectorOpen,
             Some('.') => TokenKind::BangDot,
             Some(',') => TokenKind::BangComma,
+            Some('\'') => TokenKind::BangQuote,
             Some('>') => TokenKind::Close(Bracket::Angle),
             Some(')') => TokenKind::Close(Bracket::Paren),
             Some(']') => TokenKind::Close(Bracket::Square),
@@ -464,6 +467,7 @@ mod tests {
         assert_eq!(kinds("!<"), [SegmentOpen]);
         assert_eq!(kinds("!["), [UVectorOpen]);
         assert_eq!(kinds("!.X !,Y"), [BangDot, Atom, BangComma, Atom]);
+        assert_eq!(kinds("!'Z"), [BangQuote, Atom]);
         assert_eq!(kinds("!\\A"), [Char]);
     }
 
