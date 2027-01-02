@@ -6,7 +6,7 @@
 use super::atom::known;
 use super::error::ErrorKind;
 use super::value::{Data, List, Value};
-use super::{BuiltinFn, EvalResult, Interp, control, function};
+use super::{BuiltinFn, EvalResult, Interp, control, function, structure, types};
 
 pub(super) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("+", BuiltinFn::Subr(add)),
@@ -55,6 +55,41 @@ pub(super) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("MAPRET", BuiltinFn::Subr(control::mapret)),
     ("MAPSTOP", BuiltinFn::Subr(control::mapstop)),
     ("MAPLEAVE", BuiltinFn::Subr(control::mapleave)),
+    ("NTH", BuiltinFn::Subr(structure::nth)),
+    ("REST", BuiltinFn::Subr(structure::rest)),
+    ("PUT", BuiltinFn::Subr(structure::put)),
+    ("PUTREST", BuiltinFn::Subr(structure::putrest)),
+    ("BACK", BuiltinFn::Subr(structure::back)),
+    ("TOP", BuiltinFn::Subr(structure::top)),
+    ("LENGTH", BuiltinFn::Subr(structure::length)),
+    ("LENGTH?", BuiltinFn::Subr(structure::length_at_most)),
+    ("EMPTY?", BuiltinFn::Subr(structure::is_empty)),
+    ("CONS", BuiltinFn::Subr(structure::cons)),
+    ("FORM", BuiltinFn::Subr(structure::form)),
+    ("TUPLE", BuiltinFn::Subr(vector)),
+    ("STRING", BuiltinFn::Subr(structure::string)),
+    ("ILIST", BuiltinFn::Subr(structure::ilist)),
+    ("IVECTOR", BuiltinFn::Subr(structure::ivector)),
+    ("ISTRING", BuiltinFn::Subr(structure::istring)),
+    ("MEMQ", BuiltinFn::Subr(structure::memq)),
+    ("MEMBER", BuiltinFn::Subr(structure::member)),
+    ("SUBSTRUC", BuiltinFn::Subr(structure::substruc)),
+    ("CHTYPE", BuiltinFn::Subr(types::chtype)),
+    ("NEWTYPE", BuiltinFn::Subr(types::newtype)),
+    ("PRIMTYPE", BuiltinFn::Subr(types::primtype)),
+    ("TYPEPRIM", BuiltinFn::Subr(types::typeprim)),
+    ("TYPE?", BuiltinFn::Subr(types::is_type)),
+    ("VALID-TYPE?", BuiltinFn::Subr(types::is_valid_type)),
+    ("STRUCTURED?", BuiltinFn::Subr(types::is_structured)),
+    ("APPLICABLE?", BuiltinFn::Subr(types::is_applicable)),
+    ("SPNAME", BuiltinFn::Subr(types::spname)),
+    ("PNAME", BuiltinFn::Subr(types::spname)),
+    ("PARSE", BuiltinFn::Subr(types::parse)),
+    ("LPARSE", BuiltinFn::Subr(types::lparse)),
+    ("UNPARSE", BuiltinFn::Subr(types::unparse)),
+    ("ASCII", BuiltinFn::Subr(types::ascii)),
+    ("GETPROP", BuiltinFn::Subr(types::getprop)),
+    ("PUTPROP", BuiltinFn::Subr(types::putprop)),
 ];
 
 // Arithmetic. Numbers are 32 bits and wrap around on overflow.

@@ -92,6 +92,18 @@ pub enum ErrorKind {
 
     #[error("{builtin} only works inside a MAPF or a MAPR")]
     NoEnclosingMap { builtin: &'static str },
+
+    #[error("{builtin}: that's past the end of the structure")]
+    OutOfRange { builtin: &'static str },
+
+    #[error("there's already a type named {name}")]
+    TypeAlreadyDefined { name: String },
+
+    #[error("there's nothing in that string to parse")]
+    NothingToParse,
+
+    #[error("that string doesn't parse: {message}")]
+    ParseFailed { message: String },
 }
 
 /// Why evaluation stopped early. Besides a real error, that can be `RETURN`,
