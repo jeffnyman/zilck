@@ -50,6 +50,7 @@ known_atoms! {
     QUOTE = "QUOTE",
     FUNCTION = "FUNCTION",
     ACTIVATION = "ACTIVATION",
+    MACRO = "MACRO",
 }
 
 #[derive(Debug)]

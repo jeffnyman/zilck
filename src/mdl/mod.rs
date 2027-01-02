@@ -13,6 +13,7 @@ mod builtins;
 mod control;
 mod error;
 mod function;
+mod macros;
 mod structure;
 mod types;
 mod value;
@@ -112,6 +113,7 @@ impl Interp {
             (known::DECL, Prim::List),
             (known::SPLICE, Prim::List),
             (known::FUNCTION, Prim::List),
+            (known::MACRO, Prim::List),
             (known::ACTIVATION, Prim::Frame),
             (known::VECTOR, Prim::Vector),
             (known::SUBR, Prim::Builtin),
@@ -210,15 +212,18 @@ impl Interp {
     /// Converts one object of syntax to a value and evaluates it.
     ///
     /// Returns `None` for syntax that doesn't stand for a value: a comment,
-    /// or a `%%` form, which is evaluated and then thrown away.
+    /// or a `%%` form, which is evaluated and then thrown away. A `%` form
+    /// that stands for several values has each of them evaluated, and the
+    /// result is the last.
     pub fn eval_node(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
-        match self.convert(node)? {
-            Some(value) => self
+        let mut last = None;
+        for value in self.convert(node)? {
+            let result = self
                 .eval_at(&value, Some(node.span))
-                .map(Some)
-                .map_err(Unwind::into_error),
-            None => Ok(None),
+                .map_err(Unwind::into_error)?;
+            last = Some(result);
         }
+        Ok(last)
     }
 
     /// Evaluates a value.
@@ -282,9 +287,14 @@ impl Interp {
     ) -> Result<Vec<Value>, Unwind> {
         let mut items = Vec::new();
         for (item, span) in cells {
-            match self.eval_segment(&item, span)? {
-                Some(spliced) => items.extend(spliced),
-                None => items.push(self.eval_at(&item, span)?),
+            if let Some(spliced) = self.eval_segment(&item, span)? {
+                items.extend(spliced);
+                continue;
+            }
+            let value = self.eval_at(&item, span)?;
+            match value.as_splicing() {
+                Some(spliced) => items.extend(spliced.iter()),
+                None => items.push(value),
             }
         }
         Ok(items)
@@ -356,6 +366,9 @@ impl Interp {
             Data::List(function) if applicable.ty() == known::FUNCTION => {
                 self.apply_function(function, args, name)
             }
+            Data::List(parts) if applicable.ty() == known::MACRO => {
+                self.apply_macro(parts, args, name)
+            }
             // A number picks an element out of a structure, or with a
             // second argument replaces it.
             Data::Fix(position) if applicable.ty() == known::FIX => {
@@ -400,12 +413,40 @@ impl Interp {
         result
     }
 
-    /// Converts syntax to a value, without evaluating it. The exception is a
+    /// Converts syntax to values, without evaluating it. The exception is a
     /// `%` form, which is evaluated on the spot and replaced by its result.
     ///
-    /// Returns `None` for comments and `%%` forms, which leave nothing
+    /// Nearly everything converts to exactly one value. Comments and `%%`
+    /// forms leave nothing behind, and a `%` form whose result is a `SPLICE`
+    /// leaves each of the splice's elements.
+    pub fn convert(&mut self, node: &Node) -> Result<Vec<Value>, MdlError> {
+        match &node.kind {
+            NodeKind::ReadMacro { discard, form } => self.read_macro(*discard, form),
+            _ => Ok(self.convert_one(node)?.into_iter().collect()),
+        }
+    }
+
+    /// Evaluates the form of a `%` or `%%` and returns what it leaves
     /// behind.
-    pub fn convert(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
+    fn read_macro(&mut self, discard: bool, form: &Node) -> Result<Vec<Value>, MdlError> {
+        let Some(value) = self.convert_one(form)? else {
+            return Ok(Vec::new());
+        };
+        let result = self
+            .eval_at(&value, self.source_span(form.span))
+            .map_err(Unwind::into_error)?;
+        if discard {
+            return Ok(Vec::new());
+        }
+        match result.data() {
+            Data::List(elements) if result.ty() == known::SPLICE => Ok(elements.iter().collect()),
+            _ => Ok(vec![result]),
+        }
+    }
+
+    /// Converts syntax that has room for one value at most, which is
+    /// everything but an element of a structure or something at top level.
+    fn convert_one(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
         let span = self.source_span(node.span);
         let value = match &node.kind {
             NodeKind::Atom(name) => Value::atom(self.atoms.intern(name)),
@@ -428,12 +469,12 @@ impl Interp {
             NodeKind::Lval(inner) => return self.convert_prefixed(known::LVAL, inner, node.span),
             NodeKind::Gval(inner) => return self.convert_prefixed(known::GVAL, inner, node.span),
             NodeKind::Quote(inner) => return self.convert_prefixed(known::QUOTE, inner, node.span),
-            NodeKind::Segment(inner) => match self.convert(inner)? {
+            NodeKind::Segment(inner) => match self.convert_one(inner)? {
                 Some(form) => form.with_type(known::SEGMENT),
                 None => return Ok(None),
             },
             NodeKind::Typed { ty, ty_span, value } => {
-                let Some(value) = self.convert(value)? else {
+                let Some(value) = self.convert_one(value)? else {
                     return Ok(None);
                 };
                 let ty = self.atoms.intern(ty);
@@ -452,16 +493,11 @@ impl Interp {
                 value.with_type(ty)
             }
             NodeKind::ReadMacro { discard, form } => {
-                let Some(value) = self.convert(form)? else {
-                    return Ok(None);
-                };
-                let result = self
-                    .eval_at(&value, self.source_span(form.span))
-                    .map_err(Unwind::into_error)?;
-                if *discard {
-                    return Ok(None);
+                let mut values = self.read_macro(*discard, form)?;
+                if values.len() > 1 {
+                    return Err(self.error_at(ErrorKind::StraySplice, span));
                 }
-                result
+                return Ok(values.pop());
             }
             NodeKind::Comment(_) => return Ok(None),
         };
@@ -471,8 +507,9 @@ impl Interp {
     fn convert_items(&mut self, nodes: &[Node]) -> Result<List, MdlError> {
         let mut cells = Vec::with_capacity(nodes.len());
         for node in nodes {
-            if let Some(value) = self.convert(node)? {
-                cells.push((value, self.source_span(node.span)));
+            let span = self.source_span(node.span);
+            for value in self.convert(node)? {
+                cells.push((value, span));
             }
         }
         Ok(List::from_cells(cells))
@@ -485,7 +522,7 @@ impl Interp {
         inner: &Node,
         span: Span,
     ) -> Result<Option<Value>, MdlError> {
-        let Some(value) = self.convert(inner)? else {
+        let Some(value) = self.convert_one(inner)? else {
             return Ok(None);
         };
         Ok(Some(Value::form(List::from_cells(vec![

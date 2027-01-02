@@ -49,9 +49,14 @@ impl Args {
                     return Ok(None);
                 };
                 *rest = rest.rest();
-                match interp.eval_segment(&item, span)? {
-                    Some(values) => spliced.extend(values),
-                    None => return interp.eval_at(&item, span).map(Some),
+                if let Some(values) = interp.eval_segment(&item, span)? {
+                    spliced.extend(values);
+                    continue;
+                }
+                let value = interp.eval_at(&item, span)?;
+                match value.as_splicing() {
+                    Some(values) => spliced.extend(values.iter()),
+                    None => return Ok(Some(value)),
                 }
             },
         }
@@ -509,13 +514,23 @@ pub(super) fn function(interp: &mut Interp, args: &List) -> EvalResult {
 /// `<DEFINE name (params) body...>` makes a function and gives it to an
 /// atom as its global value.
 pub(super) fn define(interp: &mut Interp, args: &List) -> EvalResult {
+    define_as(interp, args, Value::function)
+}
+
+/// Does the work of `DEFINE` and `DEFMAC`, which differ only in what they
+/// make of the function once it's built.
+pub(super) fn define_as(
+    interp: &mut Interp,
+    args: &List,
+    finish: impl FnOnce(List) -> Value,
+) -> EvalResult {
     let Some((first, span)) = args.cells().next() else {
         let expected = "a name, a parameter list, and at least 1 expression";
         return Err(interp.wrong_count(expected, 0).into());
     };
     let Some(atom) = first.as_atom() else {
         let kind = ErrorKind::WrongType {
-            builtin: "DEFINE",
+            builtin: interp.calling,
             index: 1,
             expected: "an ATOM",
             found: interp.type_name(&first),
@@ -528,7 +543,7 @@ pub(super) fn define(interp: &mut Interp, args: &List) -> EvalResult {
     }
 
     let function = interp.make_function(&args.rest())?;
-    interp.set_global(atom, Value::function(function));
+    interp.set_global(atom, finish(function));
     Ok(first)
 }
 

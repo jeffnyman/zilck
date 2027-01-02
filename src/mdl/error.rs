@@ -54,6 +54,14 @@ pub enum ErrorKind {
     #[error("a segment only makes sense inside a list, a vector, or a form's arguments")]
     StraySegment,
 
+    #[error(
+        "a `%` form that produces a SPLICE only makes sense inside a structure or at top level"
+    )]
+    StraySplice,
+
+    #[error("a macro has to hold the function that works out what a call to it stands for")]
+    BadMacro,
+
     #[error("a segment has to produce a list or a vector, not a value of type {ty}")]
     SegmentNotStructured { ty: String },
 
