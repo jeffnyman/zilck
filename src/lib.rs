@@ -4,6 +4,7 @@
 //! thin wrapper around it, and so is anything else that wants to compile ZIL
 //! without shelling out.
 
+pub mod files;
 pub mod mdl;
 pub mod reader;
 pub mod source;

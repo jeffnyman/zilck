@@ -6,7 +6,9 @@
 use super::atom::known;
 use super::error::ErrorKind;
 use super::value::{Data, List, Value};
-use super::{BuiltinFn, EvalResult, Interp, control, function, macros, structure, types};
+use super::{
+    BuiltinFn, EvalResult, Interp, control, function, load, macros, print, structure, types,
+};
 
 pub(super) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("+", BuiltinFn::Subr(add)),
@@ -45,6 +47,12 @@ pub(super) const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("APPLY", BuiltinFn::Subr(function::apply)),
     ("FUNCTION", BuiltinFn::Fsubr(function::function)),
     ("DEFINE", BuiltinFn::Fsubr(function::define)),
+    ("INSERT-FILE", BuiltinFn::Subr(load::insert_file)),
+    ("FLOAD", BuiltinFn::Subr(load::insert_file)),
+    ("PRINC", BuiltinFn::Subr(print::princ)),
+    ("PRIN1", BuiltinFn::Subr(print::prin1)),
+    ("PRINT", BuiltinFn::Subr(print::print)),
+    ("CRLF", BuiltinFn::Subr(print::crlf)),
     ("DEFMAC", BuiltinFn::Fsubr(macros::defmac)),
     ("EXPAND", BuiltinFn::Subr(macros::expand)),
     ("PROG", BuiltinFn::Fsubr(control::prog)),

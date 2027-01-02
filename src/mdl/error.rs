@@ -62,6 +62,15 @@ pub enum ErrorKind {
     #[error("a macro has to hold the function that works out what a call to it stands for")]
     BadMacro,
 
+    #[error("there's no file named {name}")]
+    FileNotFound { name: String },
+
+    #[error("{name} can't be read: {message}")]
+    FileUnreadable { name: String, message: String },
+
+    #[error("{message}")]
+    Syntax { message: String },
+
     #[error("a segment has to produce a list or a vector, not a value of type {ty}")]
     SegmentNotStructured { ty: String },
 
