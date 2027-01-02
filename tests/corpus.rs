@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use zilck::files::DiskFiles;
+use zilck::mdl::{ErrorKind, Interp};
 use zilck::reader::Reader;
 use zilck::source::SourceMap;
 
@@ -55,4 +57,41 @@ fn zork1_source_reads_without_errors() {
 
     assert!(problems.is_empty(), "read errors:\n{}", problems.join("\n"));
     assert!(forms > 0, "expected to find some source to read");
+}
+
+#[test]
+fn zork1_main_file_pulls_in_every_file_it_inserts() {
+    let Some(dir) = resources().map(|dir| dir.join("corpus/zork1-zil")) else {
+        eprintln!("skipped: no resources directory");
+        return;
+    };
+    if !dir.join("zork1.zil").is_file() {
+        eprintln!("skipped: no Zork I source in the resources directory");
+        return;
+    }
+
+    let mut interp = Interp::with_files(DiskFiles::new(&dir));
+    interp.set_output(Box::new(std::io::sink()));
+    interp
+        .load("zork1.zil")
+        .expect("the main file should be found");
+
+    // The evaluator doesn't know ZIL's own forms yet, so there are plenty
+    // of errors. What matters here is that none of them is about a file:
+    // the main file and the nine it inserts all got found and read.
+    let about_files: Vec<_> = interp
+        .errors()
+        .iter()
+        .filter(|error| {
+            matches!(
+                error.kind,
+                ErrorKind::FileNotFound { .. }
+                    | ErrorKind::FileUnreadable { .. }
+                    | ErrorKind::Syntax { .. }
+            )
+        })
+        .map(|error| interp.describe(error))
+        .collect();
+    assert!(about_files.is_empty(), "{}", about_files.join("\n"));
+    assert_eq!(interp.sources().len(), 10);
 }

@@ -13,7 +13,9 @@ mod builtins;
 mod control;
 mod error;
 mod function;
+mod load;
 mod macros;
+mod print;
 mod structure;
 mod types;
 mod value;
@@ -28,8 +30,9 @@ pub use value::{BuiltinId, Data, FrameId, List, MdlString, MdlVector, Prim, Valu
 use error::Unwind;
 use function::Args;
 
+use crate::files::{FileAccess, MemoryFiles};
 use crate::reader::{Node, NodeKind, write_atom, write_string};
-use crate::source::Span;
+use crate::source::{SourceMap, Span};
 
 /// How much stack evaluation can use before giving up, unless told
 /// otherwise. See [`Interp::set_stack_budget`].
@@ -83,10 +86,25 @@ pub struct Interp {
     /// Set while converting syntax that didn't come from a source file, so
     /// nothing made from it claims a place in one.
     detached: bool,
+    /// Where source files come from.
+    files: Box<dyn FileAccess>,
+    /// The text of every file loaded so far.
+    sources: SourceMap,
+    /// Where `PRINC` and its relatives write.
+    output: Box<dyn std::io::Write>,
+    /// What went wrong in the files loaded so far.
+    errors: Vec<MdlError>,
 }
 
 impl Interp {
+    /// An evaluator with no source files to load. Fine for evaluating
+    /// syntax that's handed to it directly.
     pub fn new() -> Self {
+        Self::with_files(MemoryFiles::new())
+    }
+
+    /// An evaluator that gets its source files from `files`.
+    pub fn with_files(files: impl FileAccess + 'static) -> Self {
         let mut interp = Self {
             atoms: AtomTable::new(),
             types: HashMap::new(),
@@ -99,6 +117,10 @@ impl Interp {
             stack_base: None,
             associations: Vec::new(),
             detached: false,
+            files: Box::new(files),
+            sources: SourceMap::new(),
+            output: Box::new(std::io::stdout()),
+            errors: Vec::new(),
         };
 
         for (ty, prim) in [
@@ -206,6 +228,18 @@ impl Interp {
         Printed {
             interp: self,
             value,
+            plain: false,
+        }
+    }
+
+    /// Something that prints a value the way `PRINC` does, for a person to
+    /// read: strings without their quotes, characters without `!\`, and
+    /// atoms without backslashes.
+    pub fn display_plain<'a>(&'a self, value: &'a Value) -> impl fmt::Display + 'a {
+        Printed {
+            interp: self,
+            value,
+            plain: true,
         }
     }
 
@@ -627,6 +661,8 @@ impl Default for Interp {
 struct Printed<'a> {
     interp: &'a Interp,
     value: &'a Value,
+    /// Whether to leave out what's only there so the text reads back.
+    plain: bool,
 }
 
 impl Printed<'_> {
@@ -643,9 +679,9 @@ impl Printed<'_> {
                 self.write_items(f, "[", vector.to_vec().into_iter(), "]")
             }
             Data::Fix(number) if ty == known::FIX => write!(f, "{number}"),
-            Data::Atom(atom) if ty == known::ATOM => write_atom(f, self.interp.atoms.name(*atom)),
-            Data::Char(ch) if ty == known::CHARACTER => write!(f, "!\\{ch}"),
-            Data::String(text) if ty == known::STRING => write_string(f, &text.text()),
+            Data::Atom(atom) if ty == known::ATOM => self.write_atom(f, *atom),
+            Data::Char(ch) if ty == known::CHARACTER => self.write_char(f, *ch),
+            Data::String(text) if ty == known::STRING => self.write_string(f, &text.text()),
 
             // Anything else is written as its type followed by its data.
             data => {
@@ -654,9 +690,9 @@ impl Printed<'_> {
                 f.write_str(" ")?;
                 match data {
                     Data::Fix(number) => write!(f, "{number}"),
-                    Data::Atom(atom) => write_atom(f, self.interp.atoms.name(*atom)),
-                    Data::Char(ch) => write!(f, "!\\{ch}"),
-                    Data::String(text) => write_string(f, &text.text()),
+                    Data::Atom(atom) => self.write_atom(f, *atom),
+                    Data::Char(ch) => self.write_char(f, *ch),
+                    Data::String(text) => self.write_string(f, &text.text()),
                     Data::List(list) => self.write_items(f, "(", list.iter(), ")"),
                     Data::Vector(vector) => {
                         self.write_items(f, "[", vector.to_vec().into_iter(), "]")
@@ -672,6 +708,31 @@ impl Printed<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn write_atom(&self, f: &mut fmt::Formatter<'_>, atom: AtomId) -> fmt::Result {
+        let name = self.interp.atoms.name(atom);
+        if self.plain {
+            f.write_str(name)
+        } else {
+            write_atom(f, name)
+        }
+    }
+
+    fn write_char(&self, f: &mut fmt::Formatter<'_>, ch: char) -> fmt::Result {
+        if self.plain {
+            write!(f, "{ch}")
+        } else {
+            write!(f, "!\\{ch}")
+        }
+    }
+
+    fn write_string(&self, f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+        if self.plain {
+            f.write_str(text)
+        } else {
+            write_string(f, text)
         }
     }
 

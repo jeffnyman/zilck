@@ -5,6 +5,8 @@
 //! every file involved in a compile, and a [`Span`] is a byte range in one of
 //! those files.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 /// Identifies one file in a [`SourceMap`].
@@ -99,7 +101,7 @@ pub enum SourceError {
 #[derive(Debug)]
 pub struct SourceFile {
     name: String,
-    text: String,
+    text: Arc<str>,
     line_starts: Vec<u32>,
 }
 
@@ -112,6 +114,14 @@ impl SourceFile {
     /// The full text of the file.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The full text of the file, to hold on to without borrowing the map.
+    ///
+    /// The evaluator needs this: it reads a file one object at a time and
+    /// may add more files to the map before it's done.
+    pub fn shared_text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
     }
 
     /// The text a span covers, if the span fits this file.
@@ -179,10 +189,25 @@ impl SourceMap {
 
         self.files.push(SourceFile {
             name,
-            text,
+            text: text.into(),
             line_starts,
         });
         Ok(FileId(id))
+    }
+
+    /// How many files the map holds.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether the map holds no files at all.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Every file, in the order they were added.
+    pub fn files(&self) -> impl Iterator<Item = &SourceFile> {
+        self.files.iter()
     }
 
     /// Looks up a file by id.
