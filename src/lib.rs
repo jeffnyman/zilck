@@ -8,6 +8,7 @@ pub mod files;
 pub mod mdl;
 pub mod reader;
 pub mod source;
+pub mod zil;
 
 /// The version of the toolchain, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -62,6 +62,20 @@ pub enum ErrorKind {
     #[error("a macro has to hold the function that works out what a call to it stands for")]
     BadMacro,
 
+    #[error(
+        "{found} isn't a version of the Z-machine (it can be ZIP, EZIP, XZIP, YZIP, or a number from 3 to 8)"
+    )]
+    UnknownVersion { found: String },
+
+    #[error("TIME only means something in version 3")]
+    TimeNeedsVersion3,
+
+    #[error("{name} isn't something a table can be built with")]
+    BadTableFlag { name: String },
+
+    #[error("a table's size has to be a number from 1 to 65535")]
+    BadTableSize,
+
     #[error("there's no file named {name}")]
     FileNotFound { name: String },
 

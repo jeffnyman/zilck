@@ -53,6 +53,7 @@ fn prim_name(prim: Prim) -> super::AtomId {
         Prim::List => known::LIST,
         Prim::Vector => known::VECTOR,
         Prim::Frame => known::ACTIVATION,
+        Prim::Table => known::TABLE,
     }
 }
 

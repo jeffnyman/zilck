@@ -537,7 +537,7 @@ pub(super) fn define_as(
         };
         return Err(interp.error_at(kind, span).into());
     };
-    if interp.global(atom).is_some() {
+    if interp.global(atom).is_some() && !interp.redefining() {
         let name = interp.atoms().name(atom).to_owned();
         return Err(interp.error(ErrorKind::AlreadyDefined { name }).into());
     }

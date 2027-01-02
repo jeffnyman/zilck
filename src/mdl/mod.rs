@@ -11,6 +11,7 @@
 mod atom;
 mod builtins;
 mod control;
+mod define;
 mod error;
 mod function;
 mod load;
@@ -27,12 +28,15 @@ pub use atom::{AtomId, AtomTable, known};
 pub use error::{ErrorKind, MdlError};
 pub use value::{BuiltinId, Data, FrameId, List, MdlString, MdlVector, Prim, Value};
 
+use crate::zil::{TableId, Width};
+
 use error::Unwind;
 use function::Args;
 
 use crate::files::{FileAccess, MemoryFiles};
 use crate::reader::{Node, NodeKind, write_atom, write_string};
 use crate::source::{SourceMap, Span};
+use crate::zil::Context;
 
 /// How much stack evaluation can use before giving up, unless told
 /// otherwise. See [`Interp::set_stack_budget`].
@@ -94,6 +98,8 @@ pub struct Interp {
     output: Box<dyn std::io::Write>,
     /// What went wrong in the files loaded so far.
     errors: Vec<MdlError>,
+    /// What the program has defined so far.
+    context: Context,
 }
 
 impl Interp {
@@ -121,6 +127,7 @@ impl Interp {
             sources: SourceMap::new(),
             output: Box::new(std::io::stdout()),
             errors: Vec::new(),
+            context: Context::new(),
         };
 
         for (ty, prim) in [
@@ -137,6 +144,10 @@ impl Interp {
             (known::FUNCTION, Prim::List),
             (known::MACRO, Prim::List),
             (known::ACTIVATION, Prim::Frame),
+            (known::TABLE, Prim::Table),
+            (known::BYTE, Prim::Fix),
+            (known::CONSTANT, Prim::List),
+            (known::GLOBAL, Prim::List),
             (known::VECTOR, Prim::Vector),
             (known::SUBR, Prim::Builtin),
             (known::FSUBR, Prim::Builtin),
@@ -155,7 +166,22 @@ impl Interp {
             interp.atoms.set_global(atom, Value::builtin(id, ty));
         }
 
+        // Infocom's source checks for this to tell its own compiler from
+        // the MDL interpreter it was sometimes loaded into. ZILF sets it
+        // too.
+        interp.atoms.set_global(known::ZILCH, Value::truth());
+
         interp
+    }
+
+    /// What the program has defined so far.
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Gives up the evaluator and keeps what the program defined.
+    pub fn into_context(self) -> Context {
+        self.context
     }
 
     pub fn atoms(&self) -> &AtomTable {
@@ -669,6 +695,7 @@ impl Printed<'_> {
     fn write(&self, f: &mut fmt::Formatter<'_>, value: &Value) -> fmt::Result {
         let ty = value.ty();
         match value.data() {
+            Data::Table(id) => self.write_table(f, *id),
             Data::List(list) if ty == known::FORM => self.write_form(f, list),
             Data::List(list) if ty == known::SEGMENT => {
                 f.write_str("!")?;
@@ -698,6 +725,7 @@ impl Printed<'_> {
                         self.write_items(f, "[", vector.to_vec().into_iter(), "]")
                     }
                     Data::Frame(frame) => write!(f, "{}", frame.0),
+                    Data::Table(id) => self.write_table(f, *id),
                     Data::Builtin(id) => {
                         let name = self
                             .interp
@@ -709,6 +737,51 @@ impl Printed<'_> {
                 }
             }
         }
+    }
+
+    /// Writes a table as the form that would build it, the way ZILF does.
+    fn write_table(&self, f: &mut fmt::Formatter<'_>, id: TableId) -> fmt::Result {
+        let Some(table) = self.interp.context.table(id) else {
+            return f.write_str("%<TABLE ()>");
+        };
+
+        let mut flags = Vec::new();
+        if table.flags.byte {
+            flags.push("BYTE");
+        }
+        match table.repeat {
+            Some(count) => {
+                f.write_str("%<ITABLE ")?;
+                match table.length_prefix {
+                    Some(Width::Byte) => f.write_str("BYTE ")?,
+                    Some(Width::Word) => f.write_str("WORD ")?,
+                    None => {}
+                }
+                write!(f, "{count} ")?;
+            }
+            None => {
+                f.write_str("%<TABLE ")?;
+                if table.length_prefix.is_some() {
+                    flags.push("LENGTH");
+                }
+            }
+        }
+        if table.flags.pure {
+            flags.push("PURE");
+        }
+        if table.flags.lexv {
+            flags.push("LEXV");
+        }
+        if table.flags.string {
+            flags.push("STRING");
+        }
+        write!(f, "({})", flags.join(" "))?;
+
+        for element in &table.elements {
+            f.write_str(" ")?;
+            self.write(f, element)?;
+        }
+        f.write_str(">")
     }
 
     fn write_atom(&self, f: &mut fmt::Formatter<'_>, atom: AtomId) -> fmt::Result {

@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use super::atom::{AtomId, known};
 use crate::source::Span;
+use crate::zil::TableId;
 
 /// Identifies a built-in subroutine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub enum Prim {
     Vector,
     Builtin,
     Frame,
+    Table,
 }
 
 /// The payload of a [`Value`].
@@ -44,6 +46,7 @@ pub enum Data {
     Vector(MdlVector),
     Builtin(BuiltinId),
     Frame(FrameId),
+    Table(TableId),
 }
 
 /// One MDL value. Cloning is cheap: structures are shared, not copied.
@@ -156,6 +159,16 @@ impl Value {
         }
     }
 
+    /// A table, which lives with the program's other definitions. The
+    /// value only says which one.
+    pub(super) fn table(id: TableId) -> Self {
+        Self {
+            ty: known::TABLE,
+            data: Data::Table(id),
+            splices: false,
+        }
+    }
+
     /// The false value: a `FALSE` with nothing in it.
     pub fn falsy() -> Self {
         Self {
@@ -235,6 +248,7 @@ impl Value {
             Data::Vector(_) => Prim::Vector,
             Data::Builtin(_) => Prim::Builtin,
             Data::Frame(_) => Prim::Frame,
+            Data::Table(_) => Prim::Table,
         }
     }
 
@@ -293,6 +307,7 @@ impl Value {
             (Data::Vector(a), Data::Vector(b)) => a.ptr_eq(b),
             (Data::Builtin(a), Data::Builtin(b)) => a == b,
             (Data::Frame(a), Data::Frame(b)) => a == b,
+            (Data::Table(a), Data::Table(b)) => a == b,
             _ => false,
         }
     }
