@@ -33,11 +33,10 @@ impl Interp {
                 let message = error.to_string();
                 self.error(ErrorKind::ParseFailed { message })
             })?;
-            if let Some(value) = self.convert(&node)? {
-                values.push(value);
-                if !all {
-                    break;
-                }
+            values.extend(self.convert(&node)?);
+            if !all && !values.is_empty() {
+                values.truncate(1);
+                break;
             }
         }
         Ok(values)
@@ -157,7 +156,10 @@ pub(super) fn is_applicable(interp: &mut Interp, args: &[Value]) -> EvalResult {
     interp.expect_count(args, 1, "exactly 1 argument")?;
     let ty = args[0].ty();
     Ok(Value::from_bool(
-        args[0].prim() == Prim::Builtin || ty == known::FUNCTION || ty == known::FIX,
+        args[0].prim() == Prim::Builtin
+            || ty == known::FUNCTION
+            || ty == known::MACRO
+            || ty == known::FIX,
     ))
 }
 

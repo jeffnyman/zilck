@@ -51,6 +51,9 @@ pub enum Data {
 pub struct Value {
     ty: AtomId,
     data: Data,
+    /// Whether this is the result of a macro that asked for its elements to
+    /// be spliced into whatever the macro call was sitting in.
+    splices: bool,
 }
 
 impl Value {
@@ -58,6 +61,7 @@ impl Value {
         Self {
             ty: known::FIX,
             data: Data::Fix(value),
+            splices: false,
         }
     }
 
@@ -65,6 +69,7 @@ impl Value {
         Self {
             ty: known::ATOM,
             data: Data::Atom(atom),
+            splices: false,
         }
     }
 
@@ -72,6 +77,7 @@ impl Value {
         Self {
             ty: known::CHARACTER,
             data: Data::Char(ch),
+            splices: false,
         }
     }
 
@@ -79,6 +85,7 @@ impl Value {
         Self {
             ty: known::STRING,
             data: Data::String(MdlString::new(text)),
+            splices: false,
         }
     }
 
@@ -86,6 +93,7 @@ impl Value {
         Self {
             ty: known::LIST,
             data: Data::List(list),
+            splices: false,
         }
     }
 
@@ -93,6 +101,7 @@ impl Value {
         Self {
             ty: known::FORM,
             data: Data::List(list),
+            splices: false,
         }
     }
 
@@ -100,6 +109,7 @@ impl Value {
         Self {
             ty: known::VECTOR,
             data: Data::Vector(MdlVector::new(items)),
+            splices: false,
         }
     }
 
@@ -108,6 +118,7 @@ impl Value {
         Self {
             ty: known::STRING,
             data: Data::String(text),
+            splices: false,
         }
     }
 
@@ -116,6 +127,7 @@ impl Value {
         Self {
             ty: known::VECTOR,
             data: Data::Vector(vector),
+            splices: false,
         }
     }
 
@@ -123,6 +135,7 @@ impl Value {
         Self {
             ty,
             data: Data::Builtin(id),
+            splices: false,
         }
     }
 
@@ -131,6 +144,7 @@ impl Value {
         Self {
             ty: known::FUNCTION,
             data: Data::List(list),
+            splices: false,
         }
     }
 
@@ -138,6 +152,7 @@ impl Value {
         Self {
             ty: known::ACTIVATION,
             data: Data::Frame(frame),
+            splices: false,
         }
     }
 
@@ -146,6 +161,7 @@ impl Value {
         Self {
             ty: known::FALSE,
             data: Data::List(List::empty()),
+            splices: false,
         }
     }
 
@@ -162,7 +178,41 @@ impl Value {
     /// The same data under a different type. The caller is responsible for
     /// the type being built on the right kind of storage.
     pub(super) fn with_type(self, ty: AtomId) -> Self {
-        Self { ty, ..self }
+        Self {
+            ty,
+            data: self.data,
+            splices: false,
+        }
+    }
+
+    /// A macro: a list holding the one thing that gets applied to work out
+    /// what a call to the macro stands for.
+    pub(super) fn macro_of(function: Value) -> Self {
+        Self {
+            ty: known::MACRO,
+            data: Data::List(List::from_values(vec![function])),
+            splices: false,
+        }
+    }
+
+    /// A `SPLICE` that a macro returned. Unlike one made any other way, its
+    /// elements take its place when it turns up as an argument or as an
+    /// element of a list or vector being evaluated.
+    pub(super) fn splicing(list: List) -> Self {
+        Self {
+            ty: known::SPLICE,
+            data: Data::List(list),
+            splices: true,
+        }
+    }
+
+    /// The elements to splice in, if this came back from a macro as a
+    /// `SPLICE`.
+    pub(super) fn as_splicing(&self) -> Option<&List> {
+        match &self.data {
+            Data::List(list) if self.splices => Some(list),
+            _ => None,
+        }
     }
 
     /// The atom naming this value's type.
