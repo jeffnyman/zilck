@@ -156,7 +156,7 @@ impl Params {
                 if bindings_only {
                     return Err(bad("only atoms and (atom value) pairs can go here"));
                 }
-                match clause.text() {
+                match clause.text().as_str() {
                     "OPTIONAL" | "OPT" => {
                         if seen_optional {
                             return Err(bad("there's more than one \"OPTIONAL\""));

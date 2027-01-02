@@ -13,6 +13,8 @@ mod builtins;
 mod control;
 mod error;
 mod function;
+mod structure;
+mod types;
 mod value;
 
 use std::collections::HashMap;
@@ -74,6 +76,12 @@ pub struct Interp {
     stack_budget: usize,
     /// Where the stack was when the outermost evaluation started.
     stack_base: Option<usize>,
+    /// Values that `PUTPROP` has associated with a pair of objects: the
+    /// item, the indicator, and the value.
+    associations: Vec<(Value, Value, Value)>,
+    /// Set while converting syntax that didn't come from a source file, so
+    /// nothing made from it claims a place in one.
+    detached: bool,
 }
 
 impl Interp {
@@ -88,6 +96,8 @@ impl Interp {
             calling: "",
             stack_budget: DEFAULT_STACK_BUDGET,
             stack_base: None,
+            associations: Vec::new(),
+            detached: false,
         };
 
         for (ty, prim) in [
@@ -346,6 +356,29 @@ impl Interp {
             Data::List(function) if applicable.ty() == known::FUNCTION => {
                 self.apply_function(function, args, name)
             }
+            // A number picks an element out of a structure, or with a
+            // second argument replaces it.
+            Data::Fix(position) if applicable.ty() == known::FIX => {
+                let mut values = args.into_values(self)?;
+                let position = Value::fix(*position);
+                match values.len() {
+                    1 => {
+                        values.push(position);
+                        self.call("NTH", |interp| structure::nth(interp, &values))
+                    }
+                    2 => {
+                        values.insert(1, position);
+                        self.call("PUT", |interp| structure::put(interp, &values))
+                    }
+                    found => Err(self
+                        .error(ErrorKind::WrongArgCount {
+                            builtin: "a FIX",
+                            expected: "a structure, or a structure and a new element",
+                            found,
+                        })
+                        .into()),
+                }
+            }
             _ => Err(self.not_applicable(applicable)),
         }
     }
@@ -373,16 +406,14 @@ impl Interp {
     /// Returns `None` for comments and `%%` forms, which leave nothing
     /// behind.
     pub fn convert(&mut self, node: &Node) -> Result<Option<Value>, MdlError> {
-        let span = Some(node.span);
+        let span = self.source_span(node.span);
         let value = match &node.kind {
             NodeKind::Atom(name) => Value::atom(self.atoms.intern(name)),
             NodeKind::Number(number) => match i32::try_from(*number) {
                 Ok(value) => Value::fix(value),
                 Err(_) => {
-                    return Err(MdlError {
-                        kind: ErrorKind::FixOutOfRange { value: *number },
-                        span,
-                    });
+                    let kind = ErrorKind::FixOutOfRange { value: *number };
+                    return Err(self.error_at(kind, span));
                 }
             },
             NodeKind::String(text) => Value::string(text),
@@ -408,17 +439,15 @@ impl Interp {
                 let ty = self.atoms.intern(ty);
                 let Some(&prim) = self.types.get(&ty) else {
                     let name = self.atoms.name(ty).to_owned();
-                    return Err(MdlError {
-                        kind: ErrorKind::UnknownType { name },
-                        span: Some(*ty_span),
-                    });
+                    let kind = ErrorKind::UnknownType { name };
+                    return Err(self.error_at(kind, self.source_span(*ty_span)));
                 };
                 if prim != value.prim() {
                     let kind = ErrorKind::TypeMismatch {
                         ty: self.atoms.name(ty).to_owned(),
                         found: self.type_name(&value),
                     };
-                    return Err(MdlError { kind, span });
+                    return Err(self.error_at(kind, span));
                 }
                 value.with_type(ty)
             }
@@ -427,7 +456,7 @@ impl Interp {
                     return Ok(None);
                 };
                 let result = self
-                    .eval_at(&value, Some(form.span))
+                    .eval_at(&value, self.source_span(form.span))
                     .map_err(Unwind::into_error)?;
                 if *discard {
                     return Ok(None);
@@ -443,7 +472,7 @@ impl Interp {
         let mut cells = Vec::with_capacity(nodes.len());
         for node in nodes {
             if let Some(value) = self.convert(node)? {
-                cells.push((value, Some(node.span)));
+                cells.push((value, self.source_span(node.span)));
             }
         }
         Ok(List::from_cells(cells))
@@ -460,9 +489,15 @@ impl Interp {
             return Ok(None);
         };
         Ok(Some(Value::form(List::from_cells(vec![
-            (Value::atom(head), Some(span)),
-            (value, Some(inner.span)),
+            (Value::atom(head), self.source_span(span)),
+            (value, self.source_span(inner.span)),
         ]))))
+    }
+
+    /// The place in the source that some syntax came from, unless it
+    /// didn't come from a source file at all.
+    fn source_span(&self, span: Span) -> Option<Span> {
+        (!self.detached).then_some(span)
     }
 
     fn type_name(&self, value: &Value) -> String {
@@ -573,7 +608,7 @@ impl Printed<'_> {
             Data::Fix(number) if ty == known::FIX => write!(f, "{number}"),
             Data::Atom(atom) if ty == known::ATOM => write_atom(f, self.interp.atoms.name(*atom)),
             Data::Char(ch) if ty == known::CHARACTER => write!(f, "!\\{ch}"),
-            Data::String(text) if ty == known::STRING => write_string(f, text.text()),
+            Data::String(text) if ty == known::STRING => write_string(f, &text.text()),
 
             // Anything else is written as its type followed by its data.
             data => {
@@ -584,7 +619,7 @@ impl Printed<'_> {
                     Data::Fix(number) => write!(f, "{number}"),
                     Data::Atom(atom) => write_atom(f, self.interp.atoms.name(*atom)),
                     Data::Char(ch) => write!(f, "!\\{ch}"),
-                    Data::String(text) => write_string(f, text.text()),
+                    Data::String(text) => write_string(f, &text.text()),
                     Data::List(list) => self.write_items(f, "(", list.iter(), ")"),
                     Data::Vector(vector) => {
                         self.write_items(f, "[", vector.to_vec().into_iter(), "]")

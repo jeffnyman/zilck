@@ -238,7 +238,7 @@ impl Value {
             (Data::Fix(a), Data::Fix(b)) => a == b,
             (Data::Atom(a), Data::Atom(b)) => a == b,
             (Data::Char(a), Data::Char(b)) => a == b,
-            (Data::String(a), Data::String(b)) => a.text() == b.text(),
+            (Data::String(a), Data::String(b)) => a.same_text(b),
             (Data::List(a), Data::List(b)) => a.ptr_eq(b),
             (Data::Vector(a), Data::Vector(b)) => a.ptr_eq(b),
             (Data::Builtin(a), Data::Builtin(b)) => a == b,
@@ -279,43 +279,86 @@ impl Value {
     }
 }
 
-/// A string value. The rest of a string shares its text with the original.
+/// A string value. Clones, and the rest of a string, share the same
+/// characters, so a change made through one is seen through the others.
 #[derive(Debug, Clone)]
 pub struct MdlString {
-    whole: Rc<str>,
-    /// Where this string starts within the shared text, in bytes.
+    chars: Rc<RefCell<Vec<char>>>,
+    /// Where this string starts within the shared characters.
     start: usize,
 }
 
 impl MdlString {
     pub fn new(text: &str) -> Self {
         Self {
-            whole: Rc::from(text),
+            chars: Rc::new(RefCell::new(text.chars().collect())),
             start: 0,
         }
     }
 
-    pub fn text(&self) -> &str {
-        self.whole.get(self.start..).unwrap_or("")
+    /// A copy of the text as it is right now.
+    pub fn text(&self) -> String {
+        self.chars.borrow().iter().skip(self.start).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.chars.borrow().len().saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text().is_empty()
+        self.len() == 0
+    }
+
+    /// The character at an index, counting from zero.
+    pub fn get(&self, index: usize) -> Option<char> {
+        self.chars.borrow().get(self.start + index).copied()
     }
 
     /// The first character, if the string has one.
     pub fn first(&self) -> Option<char> {
-        self.text().chars().next()
+        self.get(0)
+    }
+
+    /// Replaces the character at an index, counting from zero. Returns
+    /// false if the string isn't that long.
+    pub fn put(&self, index: usize, ch: char) -> bool {
+        match self.chars.borrow_mut().get_mut(self.start + index) {
+            Some(slot) => {
+                *slot = ch;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The string without its first `count` characters, if it has that
+    /// many.
+    pub fn rest_by(&self, count: usize) -> Option<MdlString> {
+        (count <= self.len()).then(|| Self {
+            chars: Rc::clone(&self.chars),
+            start: self.start + count,
+        })
     }
 
     /// The string without its first character. The rest of an empty string
     /// is empty.
     pub fn rest(&self) -> MdlString {
-        let skip = self.first().map_or(0, char::len_utf8);
-        Self {
-            whole: Rc::clone(&self.whole),
-            start: self.start + skip,
-        }
+        self.rest_by(1).unwrap_or_else(|| self.clone())
+    }
+
+    /// The string with `count` of the characters before it put back, if
+    /// there are that many.
+    pub fn back(&self, count: usize) -> Option<MdlString> {
+        Some(Self {
+            chars: Rc::clone(&self.chars),
+            start: self.start.checked_sub(count)?,
+        })
+    }
+
+    /// Whether two strings have the same text.
+    pub fn same_text(&self, other: &MdlString) -> bool {
+        let (left, right) = (self.chars.borrow(), other.chars.borrow());
+        left.get(self.start..) == right.get(other.start..)
     }
 }
 
@@ -352,18 +395,50 @@ impl MdlVector {
         self.len() == 0
     }
 
+    /// The element at an index, counting from zero.
+    pub fn get(&self, index: usize) -> Option<Value> {
+        self.items.borrow().get(self.start + index).cloned()
+    }
+
     /// The first element, if the vector has one.
     pub fn first(&self) -> Option<Value> {
-        self.items.borrow().get(self.start).cloned()
+        self.get(0)
+    }
+
+    /// Replaces the element at an index, counting from zero. Returns false
+    /// if the vector isn't that long.
+    pub fn put(&self, index: usize, value: Value) -> bool {
+        // The old element is dropped after the borrow ends, in case
+        // dropping it reaches back into this vector.
+        let old = match self.items.borrow_mut().get_mut(self.start + index) {
+            Some(slot) => std::mem::replace(slot, value),
+            None => return false,
+        };
+        drop(old);
+        true
+    }
+
+    /// The vector without its first `count` elements, if it has that many.
+    pub fn rest_by(&self, count: usize) -> Option<MdlVector> {
+        (count <= self.len()).then(|| Self {
+            items: Rc::clone(&self.items),
+            start: self.start + count,
+        })
     }
 
     /// The vector without its first element. The rest of an empty vector is
     /// empty.
     pub fn rest(&self) -> MdlVector {
-        Self {
+        self.rest_by(1).unwrap_or_else(|| self.clone())
+    }
+
+    /// The vector with `count` of the elements before it put back, if there
+    /// are that many.
+    pub fn back(&self, count: usize) -> Option<MdlVector> {
+        Some(Self {
             items: Rc::clone(&self.items),
-            start: self.start + usize::from(!self.is_empty()),
-        }
+            start: self.start.checked_sub(count)?,
+        })
     }
 
     pub fn ptr_eq(&self, other: &MdlVector) -> bool {
@@ -427,6 +502,45 @@ impl List {
 
     pub fn len(&self) -> usize {
         self.iter().count()
+    }
+
+    /// The list without its first `count` elements, if it has that many.
+    pub fn rest_by(&self, count: usize) -> Option<List> {
+        let mut list = self.clone();
+        for _ in 0..count {
+            if list.is_empty() {
+                return None;
+            }
+            list = list.rest();
+        }
+        Some(list)
+    }
+
+    /// Replaces the first element. Returns false if the list is empty.
+    pub fn put_first(&self, value: Value) -> bool {
+        match &self.0 {
+            Some(cons) => {
+                // Dropped after the borrow ends, in case dropping it
+                // reaches back into this cell.
+                let old = cons.first.replace(value);
+                drop(old);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replaces everything after the first element. Returns false if the
+    /// list is empty.
+    pub fn put_rest(&self, rest: List) -> bool {
+        match &self.0 {
+            Some(cons) => {
+                let old = cons.rest.replace(rest);
+                drop(old);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether two lists start at the same cell. Two empty lists count as
@@ -566,6 +680,54 @@ mod tests {
         assert_eq!(text.rest().text(), "ab");
         assert_eq!(text.rest().rest().rest().text(), "");
         assert!(text.rest().rest().rest().rest().is_empty());
+    }
+
+    #[test]
+    fn a_change_to_a_structure_shows_through_everything_sharing_it() {
+        let list = List::from_values([Value::fix(1), Value::fix(2), Value::fix(3)]);
+        let tail = list.rest();
+        assert!(tail.put_first(Value::fix(9)));
+        assert!(list.put_rest(List::from_values([Value::fix(7)])));
+        assert_eq!(numbers(&tail), [9, 3]);
+        assert_eq!(numbers(&list), [1, 7]);
+        assert!(!List::empty().put_first(Value::fix(1)));
+        assert!(!List::empty().put_rest(List::empty()));
+
+        let vector = MdlVector::new(vec![Value::fix(1), Value::fix(2)]);
+        assert!(vector.rest().put(0, Value::fix(9)));
+        assert_eq!(vector.get(1).and_then(|value| value.as_fix()), Some(9));
+        assert!(!vector.put(2, Value::fix(0)));
+
+        let text = MdlString::new("abc");
+        assert!(text.rest().put(0, 'x'));
+        assert_eq!(text.text(), "axc");
+        assert!(!text.put(3, 'z'));
+    }
+
+    #[test]
+    fn stepping_back_undoes_a_rest() {
+        let vector = MdlVector::new(vec![Value::fix(1), Value::fix(2), Value::fix(3)]);
+        let rest = vector.rest_by(2).expect("the vector has two elements");
+
+        assert_eq!(rest.len(), 1);
+        assert!(rest.back(2).is_some_and(|whole| whole.ptr_eq(&vector)));
+        assert!(rest.back(3).is_none());
+        assert!(vector.rest_by(4).is_none());
+
+        let text = MdlString::new("abc");
+        let rest = text.rest_by(2).expect("the string has two characters");
+        assert_eq!(rest.back(1).map(|text| text.text()).as_deref(), Some("bc"));
+        assert!(text.rest_by(3).is_some_and(|rest| rest.is_empty()));
+        assert!(text.rest_by(4).is_none());
+    }
+
+    #[test]
+    fn the_rest_of_a_list_by_a_count() {
+        let list = List::from_values([Value::fix(1), Value::fix(2)]);
+
+        assert_eq!(list.rest_by(0).map(|rest| numbers(&rest)), Some(vec![1, 2]));
+        assert!(list.rest_by(2).is_some_and(|rest| rest.is_empty()));
+        assert!(list.rest_by(3).is_none());
     }
 
     #[test]
