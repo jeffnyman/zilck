@@ -51,6 +51,12 @@ known_atoms! {
     FUNCTION = "FUNCTION",
     ACTIVATION = "ACTIVATION",
     MACRO = "MACRO",
+    TABLE = "TABLE",
+    BYTE = "BYTE",
+    CONSTANT = "CONSTANT",
+    GLOBAL = "GLOBAL",
+    REDEFINE = "REDEFINE",
+    ZILCH = "ZILCH",
 }
 
 #[derive(Debug)]

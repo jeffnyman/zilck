@@ -95,3 +95,37 @@ fn zork1_main_file_pulls_in_every_file_it_inserts() {
     assert!(about_files.is_empty(), "{}", about_files.join("\n"));
     assert_eq!(interp.sources().len(), 10);
 }
+
+#[test]
+fn zork1_defines_its_routines_globals_constants_and_tables() {
+    let Some(dir) = resources().map(|dir| dir.join("corpus/zork1-zil")) else {
+        eprintln!("skipped: no resources directory");
+        return;
+    };
+    if !dir.join("zork1.zil").is_file() {
+        eprintln!("skipped: no Zork I source in the resources directory");
+        return;
+    }
+
+    let mut interp = Interp::with_files(DiskFiles::new(&dir));
+    interp.set_output(Box::new(std::io::sink()));
+    interp
+        .load("zork1.zil")
+        .expect("the main file should be found");
+
+    // The only errors left should be forms that aren't defined yet.
+    let unexpected: Vec<_> = interp
+        .errors()
+        .iter()
+        .filter(|error| !matches!(error.kind, ErrorKind::UnassignedCall { .. }))
+        .map(|error| interp.describe(error))
+        .collect();
+    assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
+
+    let context = interp.context();
+    assert_eq!(context.version(), zilck::zil::ZVersion::V3);
+    assert_eq!(context.routines().count(), 441, "routines");
+    assert_eq!(context.globals().count(), 151, "globals");
+    assert_eq!(context.constants().count(), 101, "constants");
+    assert_eq!(context.tables().count(), 186, "tables");
+}
